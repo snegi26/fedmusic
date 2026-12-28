@@ -288,6 +288,15 @@ def _distance_matrix(
 
 
 def stage_report(args: argparse.Namespace, clients: Sequence[str], delta: float) -> Path:
+    from fedlora_music.reporting import (
+        privacy_utility_tradeoff,
+        render_privacy_utility_md,
+        render_variant_comparison_md,
+        variant_comparison,
+        write_plots,
+    )
+    from fedlora_music.reproducibility import build_provenance
+
     rows: list[dict[str, Any]] = []
     first = args.bench_dir / "runs" / sigma_label(args.sigmas[0])
     base_reports, base_emb = _load_eval(first, clients)
@@ -314,7 +323,76 @@ def stage_report(args: argparse.Namespace, clients: Sequence[str], delta: float)
         writer = csv.DictWriter(fh, fieldnames=list(rows[0]))
         writer.writeheader()
         writer.writerows(rows)
-    md = render_markdown(rows, len(clients), args.rounds, delta)
+
+    comparison = variant_comparison(rows)
+    tradeoff = privacy_utility_tradeoff(rows)
+    plots = write_plots(
+        rows, comparison, args.bench_dir / "plots", title_prefix=args.bench_dir.name
+    )
+
+    part_path = args.bench_dir / "partition.json"
+    part_prov = (
+        json.loads(part_path.read_text(encoding="utf-8")).get("provenance")
+        if part_path.is_file()
+        else None
+    )
+    spec = getattr(args, "spec", None)
+    model_info: dict[str, Any] | None = None
+    if spec is not None:
+        backend = backend_class(spec.backend)(spec)
+        try:
+            fp: str | None = backend.fingerprint()
+        except (FileNotFoundError, ValueError):
+            fp = None
+        model_info = {
+            "backend": spec.backend,
+            "variant": backend.variant,
+            "key": backend.key,
+            "fingerprint": fp,
+        }
+    provenance = build_provenance(
+        dataset=(part_prov or {}).get("dataset", {"kind": "unknown"}),
+        preprocessing={
+            **(part_prov or {}).get("preprocessing", {}),
+            "rounds": args.rounds,
+            "sigmas": list(args.sigmas),
+            "delta": delta,
+            "variants": list(args.variants),
+            "samples_per_prompt": getattr(args, "samples_per_prompt", None),
+            "duration": getattr(args, "duration", None),
+            "no_embeddings": getattr(args, "no_embeddings", None),
+        },
+        seeds={**(part_prov or {}).get("seeds", {})},
+        model=model_info,
+    )
+    summary_payload = {
+        "schema_version": 1,
+        "clients": list(clients),
+        "rounds": args.rounds,
+        "delta": delta,
+        "sigmas": list(args.sigmas),
+        "provenance": provenance,
+        "rows": rows,
+        "variant_comparison": comparison,
+        "privacy_utility_tradeoff": tradeoff,
+        "plots": plots,
+    }
+    (args.bench_dir / "results.json").write_text(
+        json.dumps(summary_payload, indent=2), encoding="utf-8"
+    )
+
+    sections = [render_markdown(rows, len(clients), args.rounds, delta)]
+    if cmp_md := render_variant_comparison_md(comparison):
+        sections.append(cmp_md)
+    if trade_md := render_privacy_utility_md(tradeoff):
+        sections.append(trade_md)
+    if plots:
+        plot_lines = ["## Plots\n"]
+        for name, rel in plots.items():
+            plot_lines.append(f"![{name}]({rel})\n")
+        sections.append("\n".join(plot_lines))
+
+    md = "\n".join(sections)
     (args.bench_dir / "results.md").write_text(md, encoding="utf-8")
     print(md)
     return csv_path

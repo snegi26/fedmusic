@@ -66,17 +66,21 @@ def _describe(t: Track) -> dict[str, Any]:
 def write_clients(
     clients: Sequence[ClientData], exp: Experiment, out_dir: Path, variant: str = "base"
 ) -> Path:
+    from fedlora_music.reproducibility import build_provenance, dataset_checksum
+
     out_dir.mkdir(parents=True, exist_ok=True)
     summary = []
+    checksum_entries: list[tuple[str, Path]] = []
     for i, client in enumerate(clients):
         cdir = out_dir / f"client-{i}"
         for split, tracks in (("train", client.train), ("eval", client.eval)):
-            samples = [
-                _sample(
-                    t, split, _materialize(t, cdir / "audio" / split, client.spec.vintage, exp.seed)
+            samples = []
+            for t in tracks:
+                fname = _materialize(t, cdir / "audio" / split, client.spec.vintage, exp.seed)
+                samples.append(_sample(t, split, fname))
+                checksum_entries.append(
+                    (f"client-{i}/{split}/{fname}", cdir / "audio" / split / fname)
                 )
-                for t in tracks
-            ]
             (cdir / f"{split}.json").write_text(
                 json.dumps(
                     {
@@ -98,6 +102,25 @@ def write_clients(
                 "eval": [_describe(t) for t in client.eval],
             }
         )
+
+    provenance = build_provenance(
+        dataset={
+            "kind": str(exp.source.get("kind", "unknown")),
+            "subset": exp.source.get("subset"),
+            "track_count": len(checksum_entries),
+            "dataset_sha256": dataset_checksum(checksum_entries),
+        },
+        preprocessing={
+            "experiment": exp.name,
+            "variant": variant,
+            "mix": exp.mix,
+            "tracks_per_client": exp.tracks_per_client,
+            "eval_fraction": exp.eval_fraction,
+            "vintage_profiles": {f"client-{i}": c.spec.vintage for i, c in enumerate(clients)},
+        },
+        seeds={"partition": exp.seed},
+    )
+
     path = out_dir / "partition.json"
     path.write_text(
         json.dumps(
@@ -107,6 +130,7 @@ def write_clients(
                 "mix": exp.mix,
                 "tracks_per_client": exp.tracks_per_client,
                 "seed": exp.seed,
+                "provenance": provenance,
                 "clients": summary,
             },
             indent=2,

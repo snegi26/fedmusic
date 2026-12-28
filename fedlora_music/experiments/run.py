@@ -128,11 +128,24 @@ def _cell(value: str | None) -> str:
 
 
 def report(exp_dir: Path) -> Path:
+    from fedlora_music.reporting import (
+        privacy_utility_tradeoff,
+        render_privacy_utility_md,
+        render_variant_comparison_md,
+        variant_comparison,
+        write_plots,
+    )
+
     variants = sorted(p for p in exp_dir.iterdir() if (p / "partition.json").is_file())
     if not variants:
         raise FileNotFoundError(f"no planned variants under {exp_dir}")
-    bench_rows, era = [], []
+    bench_rows: list[dict[str, Any]] = []
+    era: list[dict[str, Any]] = []
+    provenance_by_setting: dict[str, Any] = {}
     for vdir in variants:
+        part = json.loads((vdir / "partition.json").read_text(encoding="utf-8"))
+        if "provenance" in part:
+            provenance_by_setting[vdir.name] = part["provenance"]
         if (vdir / "results.csv").is_file():
             with (vdir / "results.csv").open(newline="", encoding="utf-8") as fh:
                 bench_rows += [
@@ -148,6 +161,11 @@ def report(exp_dir: Path) -> Path:
             writer.writerows(rows)
 
     md = [f"# {exp_dir.name}\n"]
+    comparison: dict[str, Any] = {"variants": [], "best_by_metric": {}}
+    tradeoff: list[dict[str, Any]] = []
+    plots: dict[str, str] = {}
+    era_summary: list[dict[str, Any]] = []
+
     if bench_rows:
         write_csv(exp_dir / "results.csv", bench_rows)
         cols = [
@@ -167,6 +185,19 @@ def report(exp_dir: Path) -> Path:
             "|" + "---|" * len(cols),
         ]
         md += ["| " + " | ".join(_cell(r.get(c)) for c in cols) + " |" for r in bench_rows]
+
+        comparison = variant_comparison(bench_rows)
+        tradeoff = privacy_utility_tradeoff(bench_rows)
+        plots = write_plots(bench_rows, comparison, exp_dir / "plots", title_prefix=exp_dir.name)
+        if cmp_md := render_variant_comparison_md(comparison):
+            md.append("\n" + cmp_md.rstrip())
+        if trade_md := render_privacy_utility_md(tradeoff):
+            md.append("\n" + trade_md.rstrip())
+        if plots:
+            md.append("\n## Plots\n")
+            for name, rel in plots.items():
+                md.append(f"![{name}]({rel})\n")
+
     if era:
         write_csv(exp_dir / "era_features.csv", era)
         groups: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
@@ -184,11 +215,54 @@ def report(exp_dir: Path) -> Path:
             wins = sum(r["era_gap"] > 0 for r in rows)
             own = fmean(r["era_distance_own"] for r in rows)
             gap = fmean(r["era_gap"] for r in rows)
+            era_summary.append(
+                {
+                    "setting": setting,
+                    "sigma": sigma,
+                    "model": model,
+                    "era_distance_own": own,
+                    "era_gap": gap,
+                    "clients_positive_gap": wins,
+                    "clients_total": len(rows),
+                }
+            )
             md.append(
                 f"| {setting} | {sigma} | {model} | {own:.3f} | {gap:.3f} | {wins}/{len(rows)} |"
             )
+
+    if provenance_by_setting:
+        md += [
+            "\n## Provenance\n",
+            "| setting | dataset | tracks | dataset SHA-256 (prefix) | seed |",
+            "|---|---|---|---|---|",
+        ]
+        for setting, prov in sorted(provenance_by_setting.items()):
+            ds = prov.get("dataset", {})
+            sha = str(ds.get("dataset_sha256") or "-")[:12]
+            kind = ds.get("kind", "unknown")
+            subset = ds.get("subset")
+            ds_label = f"{kind} ({subset})" if subset else str(kind)
+            seed = prov.get("seeds", {}).get("partition", "-")
+            md.append(
+                f"| {setting} | {ds_label} | {ds.get('track_count', '-')} | `{sha}` | {seed} |"
+            )
+
     if len(md) == 1:
         md.append("No results yet: run the experiment first.")
+
+    summary_payload = {
+        "schema_version": 1,
+        "experiment": exp_dir.name,
+        "settings": [v.name for v in variants],
+        "provenance": provenance_by_setting,
+        "benchmark_rows": bench_rows,
+        "variant_comparison": comparison,
+        "privacy_utility_tradeoff": tradeoff,
+        "era_summary": era_summary,
+        "plots": plots,
+    }
+    (exp_dir / "summary.json").write_text(json.dumps(summary_payload, indent=2), encoding="utf-8")
+
     path = exp_dir / "report.md"
     path.write_text("\n".join(md) + "\n", encoding="utf-8")
     print(path.read_text(encoding="utf-8"))

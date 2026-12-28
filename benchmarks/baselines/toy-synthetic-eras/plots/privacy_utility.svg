@@ -1,0 +1,44 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 680 380" width="680" height="380" font-family="system-ui, -apple-system, sans-serif">
+<rect width="680" height="380" fill="#ffffff" rx="8"/>
+<text x="340.0" y="26" text-anchor="middle" font-size="15" font-weight="600" fill="#0f172a">synthetic-eras: Privacy Budget (ε) vs heldout_loss</text>
+<line x1="72" y1="316.0" x2="652" y2="316.0" stroke="#e2e8f0" stroke-width="1"/>
+<text x="64" y="320.0" text-anchor="end" font-size="11" fill="#475569">2.18</text>
+<line x1="72" y1="249.0" x2="652" y2="249.0" stroke="#e2e8f0" stroke-width="1"/>
+<text x="64" y="253.0" text-anchor="end" font-size="11" fill="#475569">2.21</text>
+<line x1="72" y1="182.0" x2="652" y2="182.0" stroke="#e2e8f0" stroke-width="1"/>
+<text x="64" y="186.0" text-anchor="end" font-size="11" fill="#475569">2.24</text>
+<line x1="72" y1="115.0" x2="652" y2="115.0" stroke="#e2e8f0" stroke-width="1"/>
+<text x="64" y="119.0" text-anchor="end" font-size="11" fill="#475569">2.27</text>
+<line x1="72" y1="48.0" x2="652" y2="48.0" stroke="#e2e8f0" stroke-width="1"/>
+<text x="64" y="52.0" text-anchor="end" font-size="11" fill="#475569">2.3</text>
+<line x1="72.0" y1="48" x2="72.0" y2="316" stroke="#f1f5f9" stroke-width="1"/>
+<text x="72.0" y="334" text-anchor="middle" font-size="11" fill="#475569">1.48</text>
+<line x1="249.2" y1="48" x2="249.2" y2="316" stroke="#f1f5f9" stroke-width="1"/>
+<text x="249.2" y="334" text-anchor="middle" font-size="11" fill="#475569">3.19</text>
+<line x1="652.0" y1="48" x2="652.0" y2="316" stroke="#f1f5f9" stroke-width="1"/>
+<text x="652.0" y="334" text-anchor="middle" font-size="11" fill="#475569">7.08</text>
+<line x1="72" y1="48" x2="72" y2="316" stroke="#334155" stroke-width="1.2"/>
+<line x1="72" y1="316" x2="652" y2="316" stroke="#334155" stroke-width="1.2"/>
+<text x="362.0" y="356" text-anchor="middle" font-size="12" fill="#334155">Privacy budget ε (lower = stricter privacy)</text>
+<text x="18" y="182.0" text-anchor="middle" font-size="12" fill="#334155" transform="rotate(-90 18 182.0)">heldout_loss</text>
+<line x1="72" y1="247.8" x2="652" y2="247.8" stroke="#64748b" stroke-width="1.5" stroke-dasharray="6,4"/>
+<text x="648" y="241.8" text-anchor="end" font-size="10" fill="#64748b">base (2.21)</text>
+<polyline fill="none" stroke="#2563eb" stroke-width="2.2" points="72.0,73.9 249.2,237.9 652.0,273.9"/>
+<circle cx="72.0" cy="73.9" r="4.2" fill="#2563eb" stroke="#ffffff" stroke-width="1.2"/>
+<circle cx="249.2" cy="237.9" r="4.2" fill="#2563eb" stroke="#ffffff" stroke-width="1.2"/>
+<circle cx="652.0" cy="273.9" r="4.2" fill="#2563eb" stroke="#ffffff" stroke-width="1.2"/>
+<polyline fill="none" stroke="#d97706" stroke-width="2.2" points="72.0,263.8 249.2,263.5 652.0,262.6"/>
+<circle cx="72.0" cy="263.8" r="4.2" fill="#d97706" stroke="#ffffff" stroke-width="1.2"/>
+<circle cx="249.2" cy="263.5" r="4.2" fill="#d97706" stroke="#ffffff" stroke-width="1.2"/>
+<circle cx="652.0" cy="262.6" r="4.2" fill="#d97706" stroke="#ffffff" stroke-width="1.2"/>
+<polyline fill="none" stroke="#059669" stroke-width="2.2" points="72.0,103.1 249.2,252.6 652.0,290.1"/>
+<circle cx="72.0" cy="103.1" r="4.2" fill="#059669" stroke="#ffffff" stroke-width="1.2"/>
+<circle cx="249.2" cy="252.6" r="4.2" fill="#059669" stroke="#ffffff" stroke-width="1.2"/>
+<circle cx="652.0" cy="290.1" r="4.2" fill="#059669" stroke="#ffffff" stroke-width="1.2"/>
+<circle cx="78" cy="368" r="4.5" fill="#2563eb"/>
+<text x="87" y="372" font-size="11" fill="#1e293b">global</text>
+<circle cx="173" cy="368" r="4.5" fill="#d97706"/>
+<text x="182" y="372" font-size="11" fill="#1e293b">personal</text>
+<circle cx="268" cy="368" r="4.5" fill="#059669"/>
+<text x="277" y="372" font-size="11" fill="#1e293b">fused</text>
+</svg>

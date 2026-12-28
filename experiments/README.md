@@ -78,13 +78,35 @@ Tracks are never shared between clients.
 
 ## Reading the results
 
+`fedlora-experiment report` and `fedlora-benchmark` emit:
+- `report.md` / `results.md` — human-readable tables covering per-setting metrics, **Model variant comparison** (`base` vs `global` vs `personal` vs `fused`), **Privacy–budget vs utility trade-off** (ordered from strictest to loosest ε), **Era signature**, and **Provenance**.
+- `summary.json` / `results.json` — machine-readable JSON summaries (`schema_version = 1`) with dataset version/subset, SHA-256 checksums, preprocessing parameters, seeds, model fingerprint, and aggregated metrics.
+- `results.csv` and `era_features.csv` — flat CSV tables for custom analysis.
+- `plots/privacy_utility.svg` and `plots/variant_comparison.svg` — standalone SVG plots (generated with zero external plotting dependencies).
+
+Key metrics:
 - **personalization_gap / top1** (CLAP style, needs embeddings): each client's
   generations sit closer to its own music than to others'. Expect it to shrink as
   `mix` grows.
-- **heldout_loss** per model (base, global, personal, fused): comparable within one
-  backend only.
+- **heldout_loss** per model (`base`, `global`, `personal`, `fused`): comparable within one
+  backend only; lower is better.
 - **era gap**: in `simulated-media`, a positive era gap with a near-zero style gap
   means the adapters learned the medium, not the music.
+
+### Expected metrics for each supplied experiment
+
+| Experiment | Primary question | Expected directional behavior (ACE-Step 1.5) | Variant ranking (`heldout_loss` / style) | Privacy–utility behavior (higher σ → lower ε) |
+|---|---|---|---|---|
+| `synthetic-eras.toml` | Pipeline & era-feature plumbing without downloads | `mix-0` cleanly separates synthetic genres & media; `mix-1` mixes genres across clients while keeping each client's own medium. On the `toy` backend, validates deterministic `partition.json`, ledger ε, and report/SVG generation (not musical quality). | Plumbing check on `toy`; see published baseline in [benchmarks/baselines/toy-synthetic-eras/](../benchmarks/baselines/toy-synthetic-eras/report.md). | Larger σ lowers ε monotonically; `global` gets noisier while `personal` stays noise-free. |
+| `genre-noniid.toml` | Effect of genre skew (`mix = 0 → 0.5 → 1.0`) | `personalization_gap` and `personalization_top1` are highest at `mix = 0` (non-IID) and shrink toward `0` as `mix → 1` (IID), while `global` held-out loss improves as data becomes more IID. | `mix = 0`: `fused` / `personal` beat `global` and `base`; `mix = 1`: `global` narrows the gap to `fused`. | Higher σ degrades `global` more than `personal`/`fused`, since client style lives in the noise-free `personal` adapter. |
+| `historic-vs-modern.toml` | Do historic-recording clients benefit or get drowned out by modern genres? | Positive `personalization_gap` and `era_gap` for `historic-a` / `historic-b` when `fused` or `personal` adapters are active; `global` alone drifts toward the modern majority. | `fused` ≈ `personal` > `global` > `base` on historic clients; check whether `fused` improves over `personal` via shared musical prior. | Raising σ reduces shared `global` drift on minority historic clients at the cost of slower global convergence. |
+| `simulated-media.toml` | Can adapters separate recording medium from musical style? | Because all 4 clients share `Folk`, CLAP style `personalization_gap` should stay modest while acoustic `era_gap` (bandwidth, hiss, crackle, stereo) is clearly positive (`> 0`). | `fused` / `personal` achieve positive `era_gap` on degraded media (`shellac-1920s`, `tape-1950s`, `vinyl-1970s`) compared to `base`. | Medium signature lives largely in `personal`, so `era_gap` stays resilient at higher σ (stricter ε). |
+| `eras-by-year.toml` | Real multi-decade personal collection (`mix = 0` vs `1`) | Mirrors `genre-noniid` + `historic-vs-modern`: both style `personalization_gap` and acoustic `era_gap` should be positive at `mix = 0` and diminish at `mix = 1`. | `fused` and `personal` beat `base` and `global` on per-decade held-out loss and era distance. | Sweep `--sigmas 2,4,8` to choose an ε budget where `fused` retains utility over `base` without triggering copy screening (`copy_rate ≈ 0`). |
+
+## Published baselines & CI smoke checks
+
+- Reproducible CPU baseline results (`toy` backend on `synthetic-eras.toml`, σ ∈ {2, 4, 8}): [benchmarks/baselines/toy-synthetic-eras/report.md](../benchmarks/baselines/toy-synthetic-eras/report.md) ([`summary.json`](../benchmarks/baselines/toy-synthetic-eras/summary.json)).
+- Offline CI smoke check validating all 5 supplied experiment definitions, provenance checksums, summaries, and SVG plots: `env/smoke-experiments.sh`.
 
 ## Caveats
 

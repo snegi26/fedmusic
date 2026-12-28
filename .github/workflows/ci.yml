@@ -63,6 +63,10 @@ jobs:
       # A real Flower simulation, evaluation and generation on the toy backend.
       - name: Run toy Flower simulation smoke check
         run: env/smoke.sh --no-tests
+      # Validate all supplied experiment definitions (experiments/*.toml), provenance, and plots.
+      - name: Run experiment definitions smoke check
+        if: matrix.python-version == '3.12'
+        run: env/smoke-experiments.sh
 
   security-and-licenses:
     runs-on: ubuntu-latest
