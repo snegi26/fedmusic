@@ -68,12 +68,13 @@ class ClapEmbedder:
         device: str | torch.device = "cpu",
         max_seconds: float = 30.0,
         batch_size: int = 8,
+        revision: str | None = None,
     ) -> None:
         from transformers import ClapModel, ClapProcessor
 
         self.device = torch.device(device)
-        self.model = ClapModel.from_pretrained(checkpoint).to(self.device).eval()
-        self.processor = ClapProcessor.from_pretrained(checkpoint)
+        self.model = ClapModel.from_pretrained(checkpoint, revision=revision).to(self.device).eval()
+        self.processor = ClapProcessor.from_pretrained(checkpoint, revision=revision)
         self.max_seconds = max_seconds
         self.batch_size = batch_size
 
