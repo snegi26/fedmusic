@@ -1,5 +1,10 @@
 # fedlora-music
 
+[![CI](https://github.com/snegi26/fedmusic/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/snegi26/fedmusic/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/snegi26/fedmusic?include_prereleases&label=release)](https://github.com/snegi26/fedmusic/releases)
+[![Python 3.11–3.12](https://img.shields.io/badge/python-3.11%20%7C%203.12-blue)](pyproject.toml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
+
 Federated LoRA personalization of music models with **Flower**, on **ACE-Step 1.5** (open-weight, MIT) by default. Each client learns its own musical style; no audio, latents, captions, sample counts, losses, or personal weights ever leave the client. The base model is pluggable (see [Model backends](#model-backends)).
 
 ## How it works
@@ -28,6 +33,25 @@ Design choices:
 - **Exact fusion for inference**: `s_g·B_g·A_g + s_p·B_p·A_p` is rewritten as one rank-24 PEFT adapter, which ACE-Step's `AceStepHandler.load_lora` loads unchanged.
 - The ACE-Step training step reuses ACE-Step's corrected trainer (`training_v2`): logit-normal timesteps from the model config, CFG dropout, flow-matching MSE.
 - **Model backends**: everything model-specific (loading, data preparation, loss, generation) sits behind one interface; the federation, DP and adapter math don't change per model. The server sends a fingerprint of its base weights, and clients with different weights refuse to train rather than corrupt the average.
+
+## Minimal end-to-end example (no downloads, CPU only)
+
+Run the full federated pipeline on the built-in `toy` backend without a GPU or external model downloads:
+
+```bash
+git clone https://github.com/snegi26/fedmusic.git && cd fedmusic
+python3 -m venv .venv && source .venv/bin/activate
+pip install torch --index-url https://download.pytorch.org/whl/cpu
+pip install -e ".[dev]"
+examples/toy_quickstart.sh /tmp/fedmusic-demo
+```
+
+**Expected runtime & outputs (~30–60 s on CPU):**
+- `fedlora-doctor` reports `OK` (or `WARN` on CPU-only/optional tools).
+- `/tmp/fedmusic-demo/server_out/global_adapter.safetensors` — aggregated global LoRA weights.
+- `/tmp/fedmusic-demo/clients/client-0/state/privacy_ledger.json` — 2 recorded DP rounds (`noise_multipliers: [4.0, 4.0]`).
+- `/tmp/fedmusic-demo/report/report.json` — held-out loss comparison across `base`, `global`, `personal`, and `fused`.
+- `/tmp/fedmusic-demo/generated/toy-*.wav` — 1-second 16 kHz mono WAV clip generated with the fused adapter.
 
 ## Linux quick start
 
@@ -135,18 +159,18 @@ The first boot installs the NVIDIA driver and ACE-Step in the guest (tens of
 minutes), then reboots once. Details in
 [env/README.md](env/README.md#3-cloud-hypervisor-microvm-linux--spare-nvidia-gpu).
 
-### Common problems
+### Troubleshooting
 
-- **`torch.cuda.is_available()` is `False`**: activate ACE-Step's `.venv`, not a
-  separate one with CPU torch.
-- **Out of GPU memory**: keep `client-resources-num-gpus=1.0`, or lower `local-steps`
-  or `batch-size` in `pyproject.toml`.
-- **Client refuses with a model mismatch**: your checkpoints differ from the
-  server's; download the same variant.
-- **Client refuses with "privacy budget exhausted"**: it has spent its
-  `epsilon-budget`, as intended.
-- **`flwr run` fails with "Failed to start local SuperLink"** behind an HTTP proxy:
-  add `127.0.0.1,localhost` to `NO_PROXY`.
+| Symptom | Likely cause | Fix |
+|---|---|---|
+| `torch.cuda.is_available()` is `False` | Wrong virtualenv (CPU torch instead of ACE-Step's CUDA env) | Activate `ACE-Step-1.5/.venv`, then verify with `fedlora-doctor`. |
+| Out of GPU memory during simulation | Multiple simulated clients share one GPU concurrently | Keep `client-resources-num-gpus=1.0`, or lower `local-steps` / `batch-size` in `pyproject.toml`. |
+| Client refuses with model mismatch (`4003`) | Client base weights differ from server's fingerprint | Download the identical checkpoint variant (`acestep-v15-turbo`, etc.) on both server and client. |
+| Client refuses with `privacy budget exhausted` (`4001`) | Cumulative ε in `state/privacy_ledger.json` would exceed budget | Expected privacy protection: raise σ (`dp-noise-multiplier`) or budget only if acceptable for your privacy policy. |
+| Client refuses with backend not allowed (`4002`) | `model-backend` is not listed in client `allowed-backends` | Review the backend code and add it to `allowed-backends` in `node_config.toml` if trusted. |
+| `flwr run` fails with "Failed to start local SuperLink" | Loopback traffic routed through an HTTP proxy | Export `NO_PROXY=127.0.0.1,localhost` and `no_proxy=127.0.0.1,localhost`. |
+| Flower downloads a second CPU `torch` on every run | Running `flwr run` without `env/local-superlink.sh` | Run `env/local-superlink.sh start` before `flwr run` to disable runtime installs. |
+| Permission errors in gVisor sandbox | Docker created missing bind-mount folders as `root` | Pre-create `.fedmusic/{data/keys,songs/train,songs/eval,models}` as your regular user before running `docker compose`. |
 
 ## Setup
 
@@ -154,12 +178,35 @@ fedlora-music runs inside ACE-Step 1.5's Python environment. ACE-Step pins
 platform-specific torch wheels (CUDA on Linux/Windows, MPS on Apple Silicon), so this
 package does not list torch and is installed into ACE-Step's virtualenv instead.
 
-### Requirements
+### Supported platforms, hardware, and dependencies
 
-- Python 3.11 or 3.12 (ACE-Step requires `>=3.11,<3.13`)
-- [uv](https://docs.astral.sh/uv/) and git
-- A CUDA GPU (recommended) or an Apple Silicon Mac with 16 GB+ unified memory (32 GB is comfortable for training). CPU works for generation but is too slow for training.
-- Disk space for the checkpoints (several GB)
+| Platform | Toy backend & tests | ACE-Step 1.5 training / generation | Sandbox / VM (`env/`) | Desktop UI (`fedlora-ui`) |
+|---|---|---|---|---|
+| **Linux (x86_64)** | Full (CI-tested) | Full (NVIDIA CUDA recommended) | gVisor, Cloud Hypervisor, Lima | GTK (`toga-gtk`) |
+| **macOS (Apple Silicon)** | Full | Supported (MPS; 16 GB+ unified RAM, 32 GB comfortable) | Lima VM (CPU-only) | Cocoa (`toga-cocoa`) & Briefcase `.app`/`.dmg` |
+| **Windows (x86_64)** | Experimental (WSL2 recommended) | Experimental via ACE-Step CUDA / WSL2 | Use WSL2 + Linux instructions | Untested |
+
+**Hardware, storage, and expected runtime:**
+
+| Workflow | Accelerator | RAM / VRAM | Free disk | Typical runtime | Expected outputs |
+|---|---|---|---|---|---|
+| `env/smoke.sh` / `examples/toy_quickstart.sh` | CPU | 2 GB RAM | >= 1 GB | 30–60 s | `global_adapter.safetensors`, `privacy_ledger.json`, `report.json`, 16 kHz `.wav` |
+| `fedlora-experiment` (`synthetic-eras.toml`, toy) | CPU | 2 GB RAM | >= 1 GB | 1–3 min | `report.md`, `results.csv`, `era_features.csv` |
+| ACE-Step 1.5 local simulation (2 clients, 10 rounds) | CUDA GPU (or M-series MPS) | >= 8 GB VRAM (server CPU needs ~8 GB RAM); 16–32 GB on Mac | >= 15 GB (checkpoints + tensors) | Minutes (CUDA) to tens of minutes (MPS) | Per-client `fused_adapter/`, `train_log.jsonl`, `privacy_ledger.json`, generated audio |
+
+**Core dependency versions** (see [pyproject.toml](pyproject.toml)):
+- **Python:** `>=3.11,<3.13` (3.11 and 3.12 tested in CI; required by ACE-Step 1.5)
+- **Core:** `flwr[simulation]>=1.36.0` (target `1.39.0`), `peft>=0.18.0`, `safetensors>=0.4.0`, `torch` (CPU wheel for toy/CI, or ACE-Step's pinned CUDA/MPS build)
+- **Optional extras:** `eval` (`soundfile>=0.12`, `transformers>=4.51`), `eval-aesthetics` (`audiobox_aesthetics`), `ui` (`toga>=0.5`), `dev` (`pytest>=8.0`, `pytest-cov>=5.0`, `ruff>=0.6`)
+- **System tools:** `git`, [uv](https://docs.astral.sh/uv/) (for ACE-Step), and optionally `docker` / `limactl` for isolated environments
+
+### Clean-environment onboarding checklist
+
+1. Install Python 3.11 or 3.12, `git`, and `uv`.
+2. Create an isolated virtualenv and install `torch` + `fedlora-music` (CPU for toy testing, or ACE-Step's `.venv` below for real music).
+3. Run `fedlora-doctor` (add `--model-root ../ACE-Step-1.5` and `--node-config <path>` when configured) and confirm no `FAIL` items.
+4. Run `examples/toy_quickstart.sh /tmp/fedmusic-demo` or `env/smoke.sh` to verify end-to-end training, DP accounting, evaluation, and generation without external downloads.
+5. Only after the toy check passes, download ACE-Step checkpoints and run real audio preparation/training.
 
 ### 1. Install ACE-Step 1.5
 
@@ -479,14 +526,24 @@ backend). See [env/README.md](env/README.md).
 ## Tests
 
 ```bash
-pytest -q        # DP math, client policy, full client round on a toy model, fusion,
-                 # eval metrics, FMA partitioning, benchmark report, UI commands
-pytest --cov     # with coverage
+pytest -q        # DP math, client policy, full client/server rounds on a toy model, fusion,
+                 # backends, eval metrics, FMA partitioning, benchmark & experiment reports, UI
+pytest --cov     # with coverage (CI enforces >= 85% coverage)
 ruff check . && ruff format --check .
+shellcheck -x -S style env/*.sh env/*/*.sh examples/*.sh
 ```
 
 The tests run on the `toy` backend, so they need neither ACE-Step nor a GPU.
 `env/smoke.sh` adds a real federated simulation, evaluation and generation (under a minute). Outside
 ACE-Step's environment, install a CPU torch first:
 `pip install torch --index-url https://download.pytorch.org/whl/cpu && pip install -e ".[dev]"`.
-CI (`.github/workflows/ci.yml`) runs lint and tests on Python 3.11 and 3.12.
+CI ([.github/workflows/ci.yml](.github/workflows/ci.yml)) runs linting, `shellcheck`, tests with
+coverage reporting and threshold enforcement on Python 3.11 and 3.12, the toy Flower simulation,
+and automated dependency, security (`bandit`, `pip-audit`), and license checks.
+
+## Contributing and security
+
+- Contribution workflow and dev guidelines: [CONTRIBUTING.md](CONTRIBUTING.md)
+- Community standards: [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md)
+- Vulnerability reporting and privacy threat model: [SECURITY.md](SECURITY.md)
+

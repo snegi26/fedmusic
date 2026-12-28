@@ -12,7 +12,7 @@ PROFILE="${PROFILE:-dev}"
 
 command -v limactl >/dev/null || { echo "Lima not found: brew install lima" >&2; exit 1; }
 
-if limactl list --quiet 2>/dev/null | grep -qx "$NAME"; then
+if grep -qx "$NAME" < <(limactl list --quiet 2>/dev/null); then
   limactl start "$NAME"
 else
   limactl start --name "$NAME" --tty=false \

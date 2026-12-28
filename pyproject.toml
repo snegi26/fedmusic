@@ -33,6 +33,7 @@ fedlora-eval = "fedlora_music.evaluate:main"
 fedlora-fma-partition = "fedlora_music.benchmark.fma:main"
 fedlora-benchmark = "fedlora_music.benchmark.runner:main"
 fedlora-experiment = "fedlora_music.experiments.run:main"
+fedlora-doctor = "fedlora_music.doctor:main"
 
 # Third-party model backends register here (name = "module:Class"); clients must
 # still list them in their node config's `allowed-backends` before they run.
@@ -133,3 +134,7 @@ testpaths = ["tests"]
 source = ["fedlora_music", "fedlora_music_ui"]
 # These modules only drive ACE-Step / Toga, which CI does not install.
 omit = ["fedlora_music_ui/app.py", "fedlora_music/prepare.py", "fedlora_music/generate.py"]
+
+[tool.coverage.report]
+fail_under = 85
+show_missing = true
