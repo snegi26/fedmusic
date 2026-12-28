@@ -1,0 +1,26 @@
+name: Research or experiment proposal
+description: Propose a benchmark, privacy-utility study, or data experiment.
+title: "[Research]: "
+labels: ["research"]
+body:
+  - type: textarea
+    id: question
+    attributes:
+      label: Research question
+      description: What hypothesis or trade-off are you investigating?
+    validations:
+      required: true
+  - type: textarea
+    id: setup
+    attributes:
+      label: Proposed experiment setup
+      description: Dataset(s), model backend, client partitioning, DP parameters (σ, C, δ, rounds), and metrics.
+    validations:
+      required: true
+  - type: textarea
+    id: reproducibility
+    attributes:
+      label: Reproducibility notes
+      description: Seeds, dataset licenses/checksums, expected compute requirements, and expected outputs.
+    validations:
+      required: false

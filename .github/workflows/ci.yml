@@ -23,7 +23,7 @@ jobs:
       - run: pip install "ruff>=0.6" shellcheck-py
       - run: ruff check .
       - run: ruff format --check .
-      - run: shellcheck -x -S style env/*.sh env/*/*.sh
+      - run: shellcheck -x -S style env/*.sh env/*/*.sh examples/*.sh
 
   test:
     runs-on: ubuntu-latest
@@ -41,6 +41,56 @@ jobs:
       # the toy backend, so the small CPU-only build is enough. ACE-Step is not installed.
       - run: pip install torch --index-url https://download.pytorch.org/whl/cpu
       - run: pip install -e ".[dev]"
-      - run: pytest --cov --cov-report=term-missing
+      - name: Validate environment with fedlora-doctor
+        run: fedlora-doctor
+      - name: Run unit, integration, and regression tests with coverage gate
+        run: |
+          pytest --cov --cov-report=term-missing --cov-report=xml --cov-fail-under=85 \
+            | tee pytest-output.txt
+          {
+            echo "### Test & Coverage Summary (Python ${{ matrix.python-version }})"
+            echo '```'
+            tail -n 45 pytest-output.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload coverage report artifact
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: coverage-py${{ matrix.python-version }}
+          path: coverage.xml
+          if-no-files-found: ignore
       # A real Flower simulation, evaluation and generation on the toy backend.
-      - run: env/smoke.sh --no-tests
+      - name: Run toy Flower simulation smoke check
+        run: env/smoke.sh --no-tests
+
+  security-and-licenses:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install torch --index-url https://download.pytorch.org/whl/cpu
+      - run: pip install -e . bandit pip-audit pip-licenses
+      - name: Static security scan (Bandit)
+        run: bandit -r fedlora_music fedlora_music_ui -ll
+      - name: Dependency vulnerability audit (pip-audit)
+        continue-on-error: true
+        run: |
+          {
+            echo "### Dependency Vulnerability Audit (pip-audit)"
+            echo '```'
+            pip-audit --progress-spinner=off --skip-editable || AUDIT_RC=$?
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit "${AUDIT_RC:-0}"
+      - name: Dependency license check (pip-licenses)
+        run: |
+          pip-licenses --from=mixed --fail-on="GPL;AGPL;GPL-2.0;GPL-3.0;AGPL-3.0" --summary --order=count
+          {
+            echo "### Runtime Dependency License Summary"
+            echo ""
+            pip-licenses --from=mixed --format=markdown --summary --order=count
+          } >> "$GITHUB_STEP_SUMMARY"

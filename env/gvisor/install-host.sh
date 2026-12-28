@@ -45,7 +45,7 @@ if [[ $GPU -eq 1 ]]; then
   # nvproxy matches the host driver version exactly (gVisor's GPU guide).
   driver="$(nvidia-smi --query-gpu=driver_version --format=csv,noheader | head -1)"
   echo "==> Host NVIDIA driver: $driver"
-  if runsc nvproxy list-supported-drivers 2>/dev/null | grep -qx "$driver"; then
+  if grep -qx "$driver" < <(runsc nvproxy list-supported-drivers 2>/dev/null); then
     echo "    supported by this runsc release"
   else
     echo "    NOT in 'runsc nvproxy list-supported-drivers': the GPU sandbox will refuse" >&2
