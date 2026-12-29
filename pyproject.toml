@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "fedlora-music"
-version = "0.1.0"
+version = "0.2.0"
 description = "Federated, privacy-preserving LoRA personalization of ACE-Step 1.5 music generation with Flower"
 readme = "README.md"
 license = { file = "LICENSE" }  # MIT; flwr requires the file form

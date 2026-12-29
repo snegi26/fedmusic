@@ -150,8 +150,12 @@ class FedLoRAConfig:
     min_available_nodes: int
     seed: int
     resume: bool = False
+    aggregation_method: str = "mean"
+    aggregation_trim_ratio: float = 0.2
 
     def __post_init__(self) -> None:
+        from fedlora_music.aggregation import validate_aggregation_config
+
         if self.num_server_rounds <= 0:
             raise ValueError(f"num-server-rounds must be > 0, got {self.num_server_rounds}")
         if not (0.0 < self.fraction_train <= 1.0) or math.isnan(self.fraction_train):
@@ -163,6 +167,7 @@ class FedLoRAConfig:
                 f"min-available-nodes ({self.min_available_nodes}) must be >= "
                 f"min-train-nodes ({self.min_train_nodes})"
             )
+        validate_aggregation_config(self.aggregation_method, self.aggregation_trim_ratio)
 
     @classmethod
     def from_run_config(cls, rc: Mapping[str, Any]) -> FedLoRAConfig:
@@ -207,6 +212,8 @@ class FedLoRAConfig:
             min_available_nodes=int(_require(rc, "min-available-nodes")),
             seed=int(_require(rc, "seed")),
             resume=bool(rc.get("resume", False)),
+            aggregation_method=str(rc.get("aggregation-method", "mean")),
+            aggregation_trim_ratio=float(rc.get("aggregation-trim-ratio", 0.2)),
         )
 
 

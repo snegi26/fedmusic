@@ -1,4 +1,4 @@
-"""Style-safe DP weight sharing and peer-to-peer uniform FedAvg merge.
+"""Style-safe DP weight sharing, ECDSA bundle signing, trusted peers, and robust merge.
 
 Privacy invariant:
     Only ``global`` adapter tensors (shared musical prior) may ever be exported,
@@ -12,12 +12,19 @@ Two safe sharing workflows:
        ``N(0, (sigma * C)^2)`` to trainable ``global`` LoRA-B coordinates before writing
        the bundle, enforcing ``LocalPolicy`` and recording the release in
        ``privacy_ledger.json``.
+
+Authenticity & robustness:
+    * Exported bundles are optionally (by default) signed with the node's ECDSA P-384
+      identity key (``signature.json`` over canonical ``manifest.json`` bytes).
+    * Incoming peer bundles can be checked against ``trusted_peers.json`` and combined
+      using uniform ``mean``, coordinate-wise ``median``, or ``trimmed_mean``.
 """
 
 from __future__ import annotations
 
 import io
 import json
+import math
 import shutil
 import tarfile
 import tempfile
@@ -29,7 +36,9 @@ from typing import Any
 import torch
 from safetensors.torch import load_file, save_file
 
+from fedlora_music import identity as identity_mod
 from fedlora_music.adapters import GLOBAL, PERSONAL, is_param_of
+from fedlora_music.aggregation import aggregate_state_dicts, validate_aggregation_config
 from fedlora_music.config import LocalPolicy, PrivacySpec
 from fedlora_music.privacy import PrivacyLedger, privatize_update
 from fedlora_music.reproducibility import file_sha256, package_version
@@ -38,7 +47,7 @@ from fedlora_music.store import ClientStore, ModelStore
 
 SAFE_BUNDLE_TYPE = "safe_global_share"
 ACCEPTED_BUNDLE_TYPES = frozenset({SAFE_BUNDLE_TYPE, "adapter"})
-BUNDLE_SCHEMA_VERSION = 1
+BUNDLE_SCHEMA_VERSION = 2
 
 
 class StyleLeakageError(PermissionError):
@@ -47,6 +56,72 @@ class StyleLeakageError(PermissionError):
 
 class BudgetRefusedError(PermissionError):
     """Raised when a DP-sanitized share would exceed the client's epsilon budget."""
+
+
+class SignatureTrustError(PermissionError):
+    """Raised when a bundle fails signature or trusted-peer enforcement."""
+
+
+def _canonical_manifest_bytes(manifest: Mapping[str, Any]) -> bytes:
+    return json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode("utf-8")
+
+
+class TrustedPeerStore:
+    """Local trusted-peers registry stored at ``<client_dir>/trusted_peers.json``."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = path.expanduser().resolve()
+
+    def list_peers(self) -> list[dict[str, Any]]:
+        if not self.path.is_file():
+            return []
+        try:
+            raw = json.loads(self.path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return []
+        peers = raw.get("peers", []) if isinstance(raw, dict) else []
+        return [p for p in peers if isinstance(p, dict) and p.get("key_fingerprint")]
+
+    def _save(self, peers: list[dict[str, Any]]) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.path.with_suffix(".tmp")
+        tmp.write_text(
+            json.dumps({"schema_version": 1, "peers": peers}, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        tmp.replace(self.path)
+
+    def add_peer(self, name: str, public_key: str) -> dict[str, Any]:
+        clean_name = name.strip()
+        if not clean_name:
+            raise ValueError("peer name must be non-empty")
+        fp = identity_mod.public_key_fingerprint(public_key)
+        clean_pub = public_key.strip()
+        peers = [p for p in self.list_peers() if p.get("key_fingerprint") != fp]
+        entry = {
+            "name": clean_name,
+            "public_key": clean_pub,
+            "key_fingerprint": fp,
+            "added_at": datetime.now(UTC).isoformat(),
+        }
+        peers.append(entry)
+        self._save(peers)
+        return entry
+
+    def remove_peer(self, key_fingerprint: str) -> bool:
+        target = key_fingerprint.strip()
+        peers = self.list_peers()
+        kept = [p for p in peers if p.get("key_fingerprint") != target]
+        if len(kept) == len(peers):
+            return False
+        self._save(kept)
+        return True
+
+    def find_by_fingerprint(self, key_fingerprint: str) -> dict[str, Any] | None:
+        for peer in self.list_peers():
+            if peer.get("key_fingerprint") == key_fingerprint:
+                return peer
+        return None
 
 
 def audit_global_state_dict(state: Mapping[str, torch.Tensor]) -> dict[str, Any]:
@@ -113,7 +188,30 @@ def latest_copy_check(local: ModelStore) -> dict[str, Any] | None:
     return None
 
 
-def _write_bundle(out_path: Path, manifest: dict[str, Any], adapter_file: Path) -> Path:
+def _check_copy_gate(
+    copy_info: Mapping[str, Any] | None, max_copy_similarity: float | None
+) -> tuple[bool, str | None]:
+    if max_copy_similarity is None:
+        return False, None
+    if not (0.0 < max_copy_similarity <= 1.0) or math.isnan(max_copy_similarity):
+        raise ValueError(f"max_copy_similarity must be in (0, 1], got {max_copy_similarity}")
+    if copy_info is None:
+        return False, None
+    max_sim = copy_info.get("max_similarity")
+    if isinstance(max_sim, (int, float)) and float(max_sim) > max_copy_similarity:
+        return True, (
+            f"Style-leakage copy gate blocked share: latest copy-screen max similarity "
+            f"{float(max_sim):.3f} exceeds ceiling {max_copy_similarity:.3f}."
+        )
+    return False, None
+
+
+def _write_bundle(
+    out_path: Path,
+    manifest: dict[str, Any],
+    adapter_file: Path,
+    signature_block: dict[str, str] | None = None,
+) -> Path:
     out_path = out_path.expanduser().resolve()
     out_path.parent.mkdir(parents=True, exist_ok=True)
     tmp = out_path.with_suffix(".tmp")
@@ -122,6 +220,11 @@ def _write_bundle(out_path: Path, manifest: dict[str, Any], adapter_file: Path) 
         info = tarfile.TarInfo(name="manifest.json")
         info.size = len(manifest_bytes)
         tf.addfile(info, io.BytesIO(manifest_bytes))
+        if signature_block is not None:
+            sig_bytes = json.dumps(signature_block, indent=2).encode("utf-8")
+            sig_info = tarfile.TarInfo(name="signature.json")
+            sig_info.size = len(sig_bytes)
+            tf.addfile(sig_info, io.BytesIO(sig_bytes))
         tf.add(adapter_file, arcname="payload/global_adapter.safetensors", recursive=False)
     tmp.replace(out_path)
     return out_path
@@ -135,6 +238,7 @@ def preview_dp_share(
     privacy: PrivacySpec,
     policy: LocalPolicy,
     server_output_dir: Path | None = None,
+    max_copy_similarity: float | None = None,
 ) -> dict[str, Any]:
     """Compute privacy budget impact, source availability, and copy-check status before sharing."""
     if source not in {"client_dp", "server"}:
@@ -145,6 +249,8 @@ def preview_dp_share(
     local = store.model(model_key)
     ledger = PrivacyLedger.load(store.ledger_path)
     eps_before = ledger.epsilon(effective.delta)
+    copy_info = latest_copy_check(local)
+    copy_blocked, copy_reason = _check_copy_gate(copy_info, max_copy_similarity)
 
     if source == "server":
         src_path = (
@@ -174,12 +280,18 @@ def preview_dp_share(
             allowed = True
             reason = None
 
+    if allowed and copy_blocked:
+        allowed = False
+        reason = copy_reason
+
     return {
         "source": source,
         "allowed": allowed,
         "reason": reason,
         "source_path": str(src_path) if src_path else None,
         "source_exists": bool(src_path and src_path.is_file()),
+        "copy_gate_blocked": copy_blocked,
+        "max_copy_similarity": max_copy_similarity,
         "effective_privacy": {
             "clip_norm": effective.clip_norm,
             "noise_multiplier": effective.noise_multiplier,
@@ -200,7 +312,7 @@ def preview_dp_share(
             "sample_counts_shared": False,
             "only_global_lora_b_noised": source == "client_dp",
         },
-        "copy_check": latest_copy_check(local),
+        "copy_check": copy_info,
     }
 
 
@@ -215,6 +327,8 @@ def export_safe_global_bundle(
     out_path: Path,
     server_output_dir: Path | None = None,
     adapter_kind: str = "global",
+    sign: bool = True,
+    max_copy_similarity: float | None = None,
     generator: torch.Generator | None = None,
 ) -> tuple[Path, dict[str, Any]]:
     """Export a style-safe, DP-sanitized global adapter ``.tar.gz`` bundle with receipt."""
@@ -227,11 +341,15 @@ def export_safe_global_bundle(
         raise ValueError(f"share source must be 'client_dp' or 'server', got {source!r}")
 
     effective = policy.effective_privacy(privacy)
-    store = ClientStore(client_dir.expanduser().resolve())
+    resolved_client = client_dir.expanduser().resolve()
+    store = ClientStore(resolved_client)
     local = store.model(model_key)
     ledger = PrivacyLedger.load(store.ledger_path)
     eps_before = ledger.epsilon(effective.delta)
     copy_info = latest_copy_check(local)
+    copy_blocked, copy_reason = _check_copy_gate(copy_info, max_copy_similarity)
+    if copy_blocked:
+        raise StyleLeakageError(copy_reason or "copy-similarity gate blocked export")
 
     stage = Path(tempfile.mkdtemp(prefix="fedlora-share-"))
     try:
@@ -317,9 +435,26 @@ def export_safe_global_bundle(
             "copy_check": copy_info,
             "files": {"payload/global_adapter.safetensors": adapter_sha},
         }
-        bundle_path = _write_bundle(out_path, manifest, sanitized_path)
+
+        signature_block: dict[str, str] | None = None
+        if sign:
+            priv_path, _ = identity_mod.ensure_identity(resolved_client / "keys")
+            signature_block = identity_mod.sign_payload(
+                priv_path, _canonical_manifest_bytes(manifest)
+            )
+
+        bundle_path = _write_bundle(out_path, manifest, sanitized_path, signature_block)
         manifest["bundle_sha256"] = file_sha256(bundle_path)
         manifest["bundle_filename"] = bundle_path.name
+        manifest["signature"] = (
+            {
+                "signed": True,
+                "algorithm": signature_block["algorithm"],
+                "key_fingerprint": signature_block["key_fingerprint"],
+            }
+            if signature_block is not None
+            else {"signed": False, "algorithm": None, "key_fingerprint": None}
+        )
         return bundle_path, manifest
     finally:
         shutil.rmtree(stage, ignore_errors=True)
@@ -331,8 +466,11 @@ def verify_global_bundle(
     expected_model_key: str | None = None,
     expected_fingerprint: str | None = None,
     allow_mismatch: bool = False,
+    trusted_peers: TrustedPeerStore | None = None,
+    require_signed: bool = False,
+    require_trusted: bool = False,
 ) -> dict[str, Any]:
-    """Verify archive safety, SHA-256 checksums, zero personal weights, and model compatibility."""
+    """Verify archive safety, SHA-256 checksums, ECDSA signature, zero personal weights, and fit."""
     bundle = bundle_path.expanduser().resolve()
     stage = Path(tempfile.mkdtemp(prefix="fedlora-verify-"))
     try:
@@ -371,6 +509,46 @@ def verify_global_bundle(
                 f"expected exactly 1 .safetensors adapter file, found {len(safetensors_files)}"
             )
 
+        # Verify optional detached ECDSA P-384 signature over canonical manifest JSON.
+        sig_path = stage / "signature.json"
+        sig_info: dict[str, Any] = {
+            "signed": False,
+            "valid": False,
+            "algorithm": None,
+            "key_fingerprint": None,
+            "trusted": False,
+            "peer_name": None,
+        }
+        if sig_path.is_file():
+            sig_block = json.loads(sig_path.read_text(encoding="utf-8"))
+            try:
+                verified = identity_mod.verify_payload(
+                    _canonical_manifest_bytes(manifest), sig_block
+                )
+            except ValueError as exc:
+                raise SignatureTrustError(f"rejected tampered bundle signature: {exc}") from exc
+            fp = verified["key_fingerprint"]
+            peer = trusted_peers.find_by_fingerprint(fp) if trusted_peers is not None else None
+            sig_info = {
+                "signed": True,
+                "valid": True,
+                "algorithm": verified["algorithm"],
+                "key_fingerprint": fp,
+                "public_key": verified["public_key"],
+                "trusted": peer is not None,
+                "peer_name": peer["name"] if peer is not None else None,
+            }
+
+        if (require_signed or require_trusted) and not sig_info["signed"]:
+            raise SignatureTrustError(
+                "rejected unsigned bundle: local verification requires signed peer bundles"
+            )
+        if require_trusted and not sig_info["trusted"]:
+            raise SignatureTrustError(
+                f"rejected untrusted signer {sig_info['key_fingerprint']}; "
+                "add this peer's public key to Trusted Peers first"
+            )
+
         state = load_file(str(safetensors_files[0]))
         audit = audit_global_state_dict(state)
 
@@ -402,6 +580,7 @@ def verify_global_bundle(
             "style_leakage_audit": audit,
             "privacy_receipt": manifest.get("privacy_receipt"),
             "copy_check": manifest.get("copy_check"),
+            "signature": sig_info,
             "created_at": manifest.get("created_at"),
         }
     finally:
@@ -415,12 +594,19 @@ def merge_global_bundles(
     expected_model_key: str | None = None,
     expected_fingerprint: str | None = None,
     allow_mismatch: bool = False,
+    method: str = "mean",
+    trim_ratio: float = 0.2,
+    trusted_peers: TrustedPeerStore | None = None,
+    require_signed: bool = False,
+    require_trusted: bool = False,
 ) -> dict[str, Any]:
-    """Verify and uniformly average (FedAvg) 1+ peer global adapter bundles without sample counts.
+    """Verify and robustly aggregate 1+ peer global adapter bundles without sample counts.
 
     Under FFA-LoRA, frozen shared ``lora_A`` matrices must match across all peer bundles;
-    ``lora_B`` matrices are averaged uniformly so no dataset sizes are ever leaked.
+    ``lora_B`` matrices are combined via ``mean``, coordinate-wise ``median``, or
+    ``trimmed_mean`` so dataset sizes are never leaked and outlier peers are damped.
     """
+    validate_aggregation_config(method, trim_ratio)
     if not bundle_paths:
         raise ValueError("at least one global adapter bundle is required to merge")
 
@@ -434,6 +620,9 @@ def merge_global_bundles(
                 expected_model_key=expected_model_key,
                 expected_fingerprint=expected_fingerprint,
                 allow_mismatch=allow_mismatch,
+                trusted_peers=trusted_peers,
+                require_signed=require_signed,
+                require_trusted=require_trusted,
             )
             verifications.append(ver)
 
@@ -443,7 +632,7 @@ def merge_global_bundles(
             st_files = list((stage / "payload").rglob("*.safetensors"))
             loaded_states.append(load_file(str(st_files[0])))
 
-        # Ensure consistent model key, fingerprint, keys, and shared frozen A across peers.
+        # Ensure consistent model key and base fingerprint across peers.
         model_keys = {v["model_key"] for v in verifications}
         if len(model_keys) > 1:
             raise ValueError(f"cannot merge bundles from different models: {sorted(model_keys)}")
@@ -451,31 +640,12 @@ def merge_global_bundles(
         if len(fps) > 1:
             raise ValueError("cannot merge bundles trained on different base-weight fingerprints")
 
-        ref_state = loaded_states[0]
-        ref_keys = set(ref_state.keys())
-        for idx, state in enumerate(loaded_states[1:], start=1):
-            if set(state.keys()) != ref_keys:
-                raise ValueError(f"bundle #{idx + 1} has mismatched adapter tensor keys")
-            for k in ref_keys:
-                if state[k].shape != ref_state[k].shape:
-                    raise ValueError(
-                        f"bundle #{idx + 1} tensor {k!r} shape {tuple(state[k].shape)} "
-                        f"!= {tuple(ref_state[k].shape)}"
-                    )
-                if ".lora_A." in k and not torch.allclose(state[k], ref_state[k], atol=1e-6):
-                    raise ValueError(
-                        f"bundle #{idx + 1} has different shared frozen lora_A for {k!r}; "
-                        "peers must share the same initial FFA-LoRA seed"
-                    )
-
-        merged: dict[str, torch.Tensor] = {}
-        n = float(len(loaded_states))
-        for k in sorted(ref_keys):
-            if ".lora_A." in k:
-                merged[k] = ref_state[k].contiguous()
-            else:
-                acc = sum(s[k].double() for s in loaded_states) / n
-                merged[k] = acc.to(dtype=ref_state[k].dtype).contiguous()
+        merged = aggregate_state_dicts(
+            loaded_states,
+            method=method,
+            trim_ratio=trim_ratio,
+            check_frozen_a=True,
+        )
 
         audit = audit_global_state_dict(merged)
         out_path = out_adapter_path.expanduser().resolve()
@@ -484,10 +654,13 @@ def merge_global_bundles(
         save_file(merged, str(tmp))
         tmp.replace(out_path)
 
+        agg_label = "uniform_fedavg_ffa_lora" if method == "mean" else f"{method}_ffa_lora"
         receipt = {
             "schema_version": BUNDLE_SCHEMA_VERSION,
             "merged_at": datetime.now(UTC).isoformat(),
-            "aggregation": "uniform_fedavg_ffa_lora",
+            "aggregation": agg_label,
+            "aggregation_method": method,
+            "trim_ratio": trim_ratio if method == "trimmed_mean" else None,
             "peer_count": len(loaded_states),
             "model_key": next(iter(model_keys)),
             "model_fingerprint": next(iter(fps)) if fps else None,
@@ -499,6 +672,7 @@ def merge_global_bundles(
                     "filename": Path(p).name,
                     "bundle_sha256": v["bundle_sha256"],
                     "privacy_receipt": v.get("privacy_receipt"),
+                    "signature": v.get("signature"),
                 }
                 for p, v in zip(bundle_paths, verifications, strict=True)
             ],

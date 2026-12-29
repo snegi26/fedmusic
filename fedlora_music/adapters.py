@@ -164,15 +164,24 @@ def fuse_adapters(
     personal_state: dict[str, torch.Tensor],
     spec: AdapterSpec,
     root: str = DEFAULT_ROOT,
+    *,
+    global_scale: float = 1.0,
+    personal_scale: float = 1.0,
 ) -> StateDict:
     """Fuse both adapters into one rank ``r_g + r_p`` adapter with scaling 1.
 
-    ``s_g B_g A_g + s_p B_p A_p == [s_g B_g | s_p B_p] @ [A_g ; A_p]`` exactly.
-    Returned keys follow the PEFT on-disk convention relative to ``model.<root>``
+    ``g_s s_g B_g A_g + p_s s_p B_p A_p == [g_s s_g B_g | p_s s_p B_p] @ [A_g ; A_p]``
+    exactly. Returned keys follow the PEFT on-disk convention relative to ``model.<root>``
     (``base_model.model.<path>.lora_{A,B}.weight``).
     """
-    s_g = spec.global_alpha / spec.global_rank
-    s_p = spec.personal_alpha / spec.personal_rank
+    import math
+
+    for label, val in (("global_scale", global_scale), ("personal_scale", personal_scale)):
+        if val < 0.0 or math.isnan(val) or math.isinf(val):
+            raise ValueError(f"{label} must be finite and >= 0, got {val}")
+
+    s_g = (spec.global_alpha / spec.global_rank) * float(global_scale)
+    s_p = (spec.personal_alpha / spec.personal_rank) * float(personal_scale)
 
     def by_prefix(
         state: dict[str, torch.Tensor], adapter: str
@@ -205,16 +214,34 @@ def export_fused_adapter(
     spec: AdapterSpec,
     out_dir: Path,
     root: str = DEFAULT_ROOT,
+    *,
+    global_scale: float = 1.0,
+    personal_scale: float = 1.0,
 ) -> Path:
     """Write a standard PEFT adapter directory (``PeftModel.from_pretrained`` loads it)."""
     out_dir.mkdir(parents=True, exist_ok=True)
     rank = spec.global_rank + spec.personal_rank
-    fused = fuse_adapters(global_state, personal_state, spec, root)
+    fused = fuse_adapters(
+        global_state,
+        personal_state,
+        spec,
+        root,
+        global_scale=global_scale,
+        personal_scale=personal_scale,
+    )
     save_file(fused, str(out_dir / "adapter_model.safetensors"))
     cfg = _lora_config(spec, rank=rank, alpha=rank)  # alpha / r == 1: scales folded into B
     cfg.lora_dropout = 0.0
     cfg.save_pretrained(str(out_dir))
     (out_dir / "fedlora_meta.json").write_text(
-        json.dumps({"global_rank": spec.global_rank, "personal_rank": spec.personal_rank}, indent=2)
+        json.dumps(
+            {
+                "global_rank": spec.global_rank,
+                "personal_rank": spec.personal_rank,
+                "global_scale": float(global_scale),
+                "personal_scale": float(personal_scale),
+            },
+            indent=2,
+        )
     )
     return out_dir

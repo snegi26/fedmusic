@@ -9,14 +9,85 @@ operator, who registers it with ``flwr supernode register <file> <connection>``.
 from __future__ import annotations
 
 import argparse
+import base64
+import hashlib
 import os
 import sys
+from collections.abc import Mapping
 from pathlib import Path
+from typing import Any
 
-from cryptography.hazmat.primitives import serialization
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 
 KEY_NAME = "supernode_key"
+SIGNATURE_ALGORITHM = "ecdsa-p384-sha384"
+
+
+def public_key_fingerprint(public_key_text: str) -> str:
+    """Return a canonical ``SHA256:<hex>`` fingerprint for an OpenSSH public key."""
+    pub = serialization.load_ssh_public_key(public_key_text.strip().encode("utf-8"))
+    if not isinstance(pub, ec.EllipticCurvePublicKey):
+        raise ValueError("expected an OpenSSH ECDSA public key")
+    canonical = pub.public_bytes(serialization.Encoding.OpenSSH, serialization.PublicFormat.OpenSSH)
+    return "SHA256:" + hashlib.sha256(canonical).hexdigest()
+
+
+def sign_payload(private_key_path: Path, payload: bytes) -> dict[str, str]:
+    """Sign ``payload`` with the local OpenSSH ECDSA P-384 private key."""
+    from fedlora_music.security import check_private_key_permissions
+
+    key_path = private_key_path.expanduser().resolve()
+    check_private_key_permissions(key_path)
+    priv = serialization.load_ssh_private_key(key_path.read_bytes(), password=None)
+    if not isinstance(priv, ec.EllipticCurvePrivateKey):
+        raise ValueError(f"identity key at {key_path} is not an ECDSA private key")
+
+    sig = priv.sign(payload, ec.ECDSA(hashes.SHA384()))
+    pub_bytes = priv.public_key().public_bytes(
+        serialization.Encoding.OpenSSH, serialization.PublicFormat.OpenSSH
+    )
+    pub_text = pub_bytes.decode("utf-8")
+    return {
+        "algorithm": SIGNATURE_ALGORITHM,
+        "public_key": pub_text,
+        "key_fingerprint": "SHA256:" + hashlib.sha256(pub_bytes).hexdigest(),
+        "signature_b64": base64.b64encode(sig).decode("ascii"),
+    }
+
+
+def verify_payload(payload: bytes, signature_block: Mapping[str, Any]) -> dict[str, Any]:
+    """Verify an ECDSA P-384 ``signature_block`` over ``payload``."""
+    algo = signature_block.get("algorithm")
+    if algo != SIGNATURE_ALGORITHM:
+        raise ValueError(f"unsupported signature algorithm {algo!r}")
+    pub_text = str(signature_block.get("public_key", "")).strip()
+    sig_b64 = str(signature_block.get("signature_b64", "")).strip()
+    if not pub_text or not sig_b64:
+        raise ValueError("signature block is missing public_key or signature_b64")
+
+    pub = serialization.load_ssh_public_key(pub_text.encode("utf-8"))
+    if not isinstance(pub, ec.EllipticCurvePublicKey):
+        raise ValueError("signer public_key is not an ECDSA public key")
+    canonical = pub.public_bytes(serialization.Encoding.OpenSSH, serialization.PublicFormat.OpenSSH)
+    computed_fp = "SHA256:" + hashlib.sha256(canonical).hexdigest()
+    declared_fp = signature_block.get("key_fingerprint")
+    if declared_fp and declared_fp != computed_fp:
+        raise ValueError("signature key_fingerprint does not match signer public_key")
+
+    try:
+        sig_bytes = base64.b64decode(sig_b64.encode("ascii"), validate=True)
+        pub.verify(sig_bytes, payload, ec.ECDSA(hashes.SHA384()))
+    except (ValueError, InvalidSignature) as exc:
+        raise ValueError("invalid ECDSA signature over bundle manifest") from exc
+
+    return {
+        "valid": True,
+        "algorithm": SIGNATURE_ALGORITHM,
+        "public_key": canonical.decode("utf-8"),
+        "key_fingerprint": computed_fp,
+    }
 
 
 def ensure_identity(out_dir: Path) -> tuple[Path, str]:

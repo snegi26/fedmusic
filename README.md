@@ -562,8 +562,11 @@ CI ([.github/workflows/ci.yml](.github/workflows/ci.yml)) runs linting, `shellch
 coverage reporting and threshold enforcement on Python 3.11 and 3.12, the toy Flower simulation,
 and automated dependency, security (`bandit`, `pip-audit`), and license checks.
 
-## Contributing and security
+## Contributing, governance, and security
 
+- Project vision, scope, and limitations: [VISION.md](VISION.md)
+- Governance, RFC process, and release policy: [GOVERNANCE.md](GOVERNANCE.md)
+- Release history: [CHANGELOG.md](CHANGELOG.md)
 - Contribution workflow and dev guidelines: [CONTRIBUTING.md](CONTRIBUTING.md)
 - Community standards: [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md)
 - Vulnerability reporting and privacy threat model: [SECURITY.md](SECURITY.md)

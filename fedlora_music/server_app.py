@@ -10,16 +10,19 @@ from __future__ import annotations
 import json
 import logging
 import time
+from collections.abc import Iterable
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
 import torch
-from flwr.app import ArrayRecord, ConfigRecord, Context
+from flwr.app import ArrayRecord, ConfigRecord, Context, Message, MetricRecord
 from flwr.serverapp import Grid, ServerApp
 from flwr.serverapp.strategy import FedAvg
 from safetensors.torch import load_file, save_file
 
 from fedlora_music.adapters import GLOBAL, adapter_state
+from fedlora_music.aggregation import aggregate_state_dicts, validate_aggregation_config
 from fedlora_music.backends import get_backend
 from fedlora_music.client_app import DP_WEIGHT_KEY, FINGERPRINT_KEY
 from fedlora_music.config import FedLoRAConfig
@@ -33,6 +36,45 @@ app = ServerApp()
 
 GLOBAL_ADAPTER_FILE = "global_adapter.safetensors"
 SERVER_STATE_FILE = "server_state.json"
+
+
+class RobustFedAvg(FedAvg):
+    """FedAvg extended with Byzantine-robust coordinate-wise median / trimmed-mean aggregation."""
+
+    def __init__(
+        self,
+        *args: Any,
+        aggregation_method: str = "mean",
+        trim_ratio: float = 0.2,
+        **kwargs: Any,
+    ) -> None:
+        validate_aggregation_config(aggregation_method, trim_ratio)
+        super().__init__(*args, **kwargs)
+        self.aggregation_method = aggregation_method
+        self.trim_ratio = trim_ratio
+
+    def aggregate_train(
+        self,
+        server_round: int,
+        replies: Iterable[Message],
+    ) -> tuple[ArrayRecord | None, MetricRecord | None]:
+        if self.aggregation_method == "mean":
+            return super().aggregate_train(server_round, replies)
+        valid_replies, _ = self._check_and_log_replies(replies, is_train=True)
+        if not valid_replies:
+            return None, None
+        reply_contents = [msg.content for msg in valid_replies]
+        states = [
+            next(iter(content.array_records.values())).to_torch_state_dict()
+            for content in reply_contents
+        ]
+        agg = aggregate_state_dicts(
+            states,
+            method=self.aggregation_method,
+            trim_ratio=self.trim_ratio,
+        )
+        metrics = self.train_metrics_aggr_fn(reply_contents, self.weighted_by_key)
+        return ArrayRecord(torch_state_dict=agg), metrics
 
 
 def initial_global_adapter(cfg: FedLoRAConfig) -> ArrayRecord:
@@ -92,12 +134,14 @@ def main(grid: Grid, context: Context) -> None:
     else:
         initial_arrays = initial_global_adapter(cfg)
 
-    strategy = FedAvg(
+    strategy = RobustFedAvg(
         fraction_train=cfg.fraction_train,
         fraction_evaluate=0.0,  # evaluation happens locally, by ear, on each client
         min_train_nodes=cfg.min_train_nodes,
         min_available_nodes=cfg.min_available_nodes,
         weighted_by_key=DP_WEIGHT_KEY,
+        aggregation_method=cfg.aggregation_method,
+        trim_ratio=cfg.aggregation_trim_ratio,
     )
     result = strategy.start(
         grid=grid,
@@ -117,6 +161,7 @@ def main(grid: Grid, context: Context) -> None:
         "schema_version": 1,
         "model_key": backend.key,
         "model_fingerprint": fp,
+        "aggregation_method": cfg.aggregation_method,
         "rounds_completed": prior_rounds + cfg.num_server_rounds,
         "adapter_sha256": file_sha256(out),
         "updated_at": datetime.now(UTC).isoformat(),
@@ -127,8 +172,9 @@ def main(grid: Grid, context: Context) -> None:
     meta_tmp.replace(meta_path)
 
     logger.info(
-        "Saved final global adapter to %s (%d total rounds, %.1fs)",
+        "Saved final global adapter to %s (%d total rounds, method=%s, %.1fs)",
         out,
         state_meta["rounds_completed"],
+        cfg.aggregation_method,
         time.monotonic() - t0,
     )
