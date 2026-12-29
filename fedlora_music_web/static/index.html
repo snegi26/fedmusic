@@ -1,0 +1,506 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>FedLoRA Music — Local Federated Studio</title>
+    <meta
+      name="description"
+      content="Vendor-neutral local web studio for federated LoRA music personalization, A/B listening, and style-safe differential privacy weight sharing."
+    />
+    <link
+      rel="icon"
+      type="image/svg+xml"
+      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23191c1f'/%3E%3Crect x='8' y='8' width='16' height='16' rx='4' fill='none' stroke='%23f5f2eb' stroke-width='2.5'/%3E%3C/svg%3E"
+    />
+    <link rel="stylesheet" href="/static/styles.css" />
+  </head>
+  <body>
+    <header class="topbar">
+      <div class="topbar-inner">
+        <div class="brand">
+          <span class="brand-mark" aria-hidden="true"></span>
+          <div>
+            <h1>FedLoRA Studio</h1>
+            <p class="brand-sub">Local Federated Music Personalization · Loopback Only</p>
+          </div>
+        </div>
+
+        <div class="status-strip" aria-live="polite">
+          <span class="meta-chip" id="hw-badge">Probing device…</span>
+          <span class="meta-chip" id="model-badge">Backend: —</span>
+          <span class="meta-chip" id="eps-chip">ε — / —</span>
+          <button type="button" class="btn btn-subtle" id="btn-workspace-toggle" aria-expanded="false">
+            Workspace
+          </button>
+        </div>
+      </div>
+
+      <section class="workspace-drawer" id="workspace-drawer" hidden>
+        <form id="workspace-form" class="drawer-grid">
+          <label class="field">
+            <span>Model backend</span>
+            <select id="ws-backend" name="model_backend"></select>
+          </label>
+          <label class="field">
+            <span>Model variant (blank = default)</span>
+            <input id="ws-variant" name="model_variant" type="text" placeholder="e.g. tiny or acestep-v15-turbo" />
+          </label>
+          <label class="field">
+            <span>Model root (ACE-Step folder)</span>
+            <input id="ws-model-root" name="model_root" type="text" placeholder="../ACE-Step-1.5" />
+          </label>
+          <label class="field">
+            <span>Client data directory</span>
+            <input id="ws-client-dir" name="client_dir" type="text" />
+          </label>
+          <label class="field">
+            <span>Server global output directory</span>
+            <input id="ws-server-dir" name="server_output_dir" type="text" />
+          </label>
+          <div class="drawer-actions">
+            <button type="submit" class="btn btn-primary" id="btn-save-workspace">Apply workspace</button>
+            <button type="button" class="btn btn-subtle" id="btn-refresh">Refresh</button>
+          </div>
+        </form>
+      </section>
+    </header>
+
+    <nav class="tabbar" aria-label="Studio sections">
+      <div class="tabbar-inner" role="tablist">
+        <button
+          type="button"
+          class="tab active"
+          role="tab"
+          id="tab-btn-share"
+          aria-selected="true"
+          data-tab="share"
+        >
+          Safe Weight Sharing
+        </button>
+        <button
+          type="button"
+          class="tab"
+          role="tab"
+          id="tab-btn-studio"
+          aria-selected="false"
+          data-tab="studio"
+        >
+          A/B Listening Studio
+        </button>
+        <button
+          type="button"
+          class="tab"
+          role="tab"
+          id="tab-btn-privacy"
+          aria-selected="false"
+          data-tab="privacy"
+        >
+          Privacy &amp; Training
+        </button>
+      </div>
+    </nav>
+
+    <main class="shell">
+      <div class="toast-region" id="toast-region" aria-live="polite"></div>
+
+      <!-- TAB 1: SAFE WEIGHT SHARING -->
+      <section class="panel active" id="panel-share" role="tabpanel" aria-labelledby="tab-btn-share">
+        <div class="boundary-strip" aria-label="Style isolation boundary">
+          <div class="boundary-zone boundary-local">
+            <div class="zone-header">
+              <span class="zone-tag zone-tag-local">Locked on this device</span>
+              <strong>Never exported or uploaded</strong>
+            </div>
+            <p>
+              Raw audio, training tensors, captions, sample counts, <code>personal</code> LoRA (your
+              musical style), and <code>fused</code> inference weights stay strictly local.
+            </p>
+          </div>
+          <div class="boundary-divider" aria-hidden="true">→ DP Gate →</div>
+          <div class="boundary-zone boundary-shared">
+            <div class="zone-header">
+              <span class="zone-tag zone-tag-safe">Style-safe shareable</span>
+              <strong>DP-sanitized global prior only</strong>
+            </div>
+            <p>
+              Only <code>global</code> LoRA-B weights cross this boundary after L2 clipping (C),
+              Gaussian noise N(0, (σC)²), ledger accounting, and SHA-256 verification.
+            </p>
+          </div>
+        </div>
+
+        <div class="two-col">
+          <article class="deck">
+            <header class="deck-head">
+              <div>
+                <h2>Export DP-Sanitized Global Weights</h2>
+                <p class="muted">
+                  Share collaborative musical structure without revealing your personal style.
+                </p>
+              </div>
+              <span class="lock-note" title="Personal and fused exports are blocked at the API layer">
+                Personal &amp; fused locked
+              </span>
+            </header>
+
+            <form id="share-export-form" class="form-stack">
+              <label class="field">
+                <span>Weight source</span>
+                <select id="share-source" name="source">
+                  <option value="client_dp">Client global adapter + fresh Gaussian DP noise</option>
+                  <option value="server">Server aggregated global adapter (0 extra ε)</option>
+                </select>
+              </label>
+              <div class="field-row">
+                <label class="field">
+                  <span>Noise multiplier σ</span>
+                  <input id="share-sigma" name="sigma" type="number" step="any" min="0.1" value="4.0" />
+                </label>
+                <label class="field">
+                  <span>Clip norm C</span>
+                  <input id="share-clip" name="clip_norm" type="number" step="any" min="0.001" value="0.05" />
+                </label>
+              </div>
+
+              <div class="preview-box" id="share-preview-box">
+                <div class="preview-row">
+                  <span>Budget check</span>
+                  <strong id="prev-status">Loading preview…</strong>
+                </div>
+                <div class="preview-metrics">
+                  <div>
+                    <span class="metric-label">ε before</span>
+                    <span class="metric-val mono" id="prev-eps-before">—</span>
+                  </div>
+                  <div>
+                    <span class="metric-label">ε after share</span>
+                    <span class="metric-val mono" id="prev-eps-after">—</span>
+                  </div>
+                  <div>
+                    <span class="metric-label">Additional ε</span>
+                    <span class="metric-val mono" id="prev-eps-cost">—</span>
+                  </div>
+                  <div>
+                    <span class="metric-label">Copy screen</span>
+                    <span class="metric-val mono" id="prev-copy">Not run</span>
+                  </div>
+                </div>
+                <p class="preview-reason" id="prev-reason" hidden></p>
+              </div>
+
+              <div class="btn-row">
+                <button type="button" class="btn btn-subtle" id="btn-share-preview">
+                  Refresh preview
+                </button>
+                <button type="submit" class="btn btn-primary" id="btn-share-export">
+                  Export Style-Safe Bundle (.tar.gz)
+                </button>
+              </div>
+            </form>
+
+            <div class="receipt" id="export-receipt" hidden>
+              <div class="receipt-head">
+                <strong>Privacy &amp; Style-Isolation Receipt</strong>
+                <a class="btn btn-primary btn-sm" id="export-download-link" href="#">Download .tar.gz</a>
+              </div>
+              <dl class="kv-grid mono" id="export-receipt-kv"></dl>
+            </div>
+          </article>
+
+          <article class="deck">
+            <header class="deck-head">
+              <div>
+                <h2>Verify &amp; Merge Peer Global Bundles</h2>
+                <p class="muted">
+                  Audit incoming <code>.tar.gz</code> bundles for zero personal tensors, SHA-256
+                  integrity, and combine 1+ peers via uniform FedAvg without a central server.
+                </p>
+              </div>
+            </header>
+
+            <div class="dropzone" id="bundle-dropzone">
+              <input id="bundle-files" type="file" accept=".gz,.tar.gz,.tgz" multiple />
+              <p class="dropzone-title">Drop peer <code>.tar.gz</code> global bundles here, or click to select</p>
+              <p class="muted" id="bundle-file-list">No bundles selected</p>
+            </div>
+
+            <label class="checkbox-row">
+              <input id="merge-install" type="checkbox" checked />
+              <span>Install merged global prior locally and re-fuse with my private personal style</span>
+            </label>
+
+            <div class="btn-row">
+              <button type="button" class="btn btn-subtle" id="btn-verify-bundle">
+                Audit First Bundle
+              </button>
+              <button type="button" class="btn btn-primary" id="btn-merge-bundles">
+                Verify &amp; Uniform FedAvg Merge
+              </button>
+            </div>
+
+            <div class="receipt" id="verify-receipt" hidden>
+              <div class="receipt-head">
+                <strong id="verify-receipt-title">Audit Result</strong>
+              </div>
+              <dl class="kv-grid mono" id="verify-receipt-kv"></dl>
+            </div>
+          </article>
+        </div>
+      </section>
+
+      <!-- TAB 2: A/B LISTENING STUDIO -->
+      <section class="panel" id="panel-studio" role="tabpanel" aria-labelledby="tab-btn-studio">
+        <article class="deck">
+          <header class="deck-head">
+            <div>
+              <h2>Generate &amp; Compare Variants Side-by-Side</h2>
+              <p class="muted">
+                Render the exact same prompt and seed across <code>base</code>, <code>global</code>,
+                <code>personal</code>, and <code>fused</code> adapters locally to hear style transfer.
+              </p>
+            </div>
+            <div class="adapter-pills" id="studio-adapter-pills"></div>
+          </header>
+
+          <form id="studio-form" class="form-stack">
+            <label class="field">
+              <span>Musical prompt / caption</span>
+              <input
+                id="st-caption"
+                name="caption"
+                type="text"
+                value="warm lo-fi hip hop, dusty vinyl drums, electric piano"
+                required
+              />
+            </label>
+
+            <div class="field-row">
+              <label class="field">
+                <span>Lyrics / tags</span>
+                <input id="st-lyrics" name="lyrics" type="text" value="[Instrumental]" />
+              </label>
+              <label class="field">
+                <span>Duration (s)</span>
+                <input id="st-duration" name="duration" type="number" step="any" min="0.2" max="600" value="2" />
+              </label>
+              <label class="field">
+                <span>Seed</span>
+                <input id="st-seed" name="seed" type="number" step="1" value="42" />
+              </label>
+              <label class="field">
+                <span>Adapter scale (<span id="st-scale-val" class="mono">1.0</span>)</span>
+                <input id="st-scale" name="adapter_scale" type="range" min="0" max="2" step="0.1" value="1.0" />
+              </label>
+            </div>
+
+            <div class="variant-checks">
+              <span class="field-caption">Variants to compare:</span>
+              <label class="check-pill"><input type="checkbox" name="variant" value="base" checked /> base</label>
+              <label class="check-pill"><input type="checkbox" name="variant" value="global" checked /> global</label>
+              <label class="check-pill"><input type="checkbox" name="variant" value="personal" checked /> personal</label>
+              <label class="check-pill"><input type="checkbox" name="variant" value="fused" checked /> fused</label>
+            </div>
+
+            <div class="btn-row">
+              <button type="submit" class="btn btn-primary" id="btn-generate-ab">
+                Generate A/B Comparison
+              </button>
+              <button type="button" class="btn btn-subtle" id="btn-studio-demo-round">
+                Run Local Toy DP Round First
+              </button>
+            </div>
+          </form>
+        </article>
+
+        <article class="deck" id="ab-player-deck" hidden>
+          <header class="deck-head">
+            <div>
+              <h2 id="ab-title">Listening Comparison</h2>
+              <p class="muted mono" id="ab-meta"></p>
+            </div>
+            <div class="ab-switcher" id="ab-switcher" role="group" aria-label="Instant A/B switch"></div>
+          </header>
+          <p class="notice-warn" id="ab-skipped" hidden></p>
+          <div class="ab-grid" id="ab-grid"></div>
+        </article>
+
+        <article class="deck">
+          <header class="deck-head">
+            <h2>Recent Studio Sessions</h2>
+          </header>
+          <div class="session-list" id="studio-history">
+            <p class="muted">No studio clips generated yet.</p>
+          </div>
+        </article>
+      </section>
+
+      <!-- TAB 3: PRIVACY & TRAINING -->
+      <section class="panel" id="panel-privacy" role="tabpanel" aria-labelledby="tab-btn-privacy">
+        <div class="two-col">
+          <article class="deck">
+            <header class="deck-head">
+              <div>
+                <h2>Client Privacy Budget</h2>
+                <p class="muted">
+                  Shared across all models on this device (<code>state/privacy_ledger.json</code>).
+                </p>
+              </div>
+              <span class="status-tag" id="budget-tag">—</span>
+            </header>
+
+            <div class="gauge-wrap">
+              <svg class="gauge-svg" viewBox="0 0 240 135" role="img" aria-label="Privacy budget gauge">
+                <path
+                  d="M 24 120 A 96 96 0 0 1 216 120"
+                  fill="none"
+                  stroke="#e4dfd4"
+                  stroke-width="14"
+                  stroke-linecap="round"
+                />
+                <path
+                  id="gauge-arc"
+                  d="M 24 120 A 96 96 0 0 1 216 120"
+                  fill="none"
+                  stroke="#1d6b52"
+                  stroke-width="14"
+                  stroke-linecap="round"
+                  stroke-dasharray="301.6"
+                  stroke-dashoffset="301.6"
+                />
+                <text x="120" y="92" text-anchor="middle" class="gauge-num" id="gauge-eps">0.00</text>
+                <text x="120" y="114" text-anchor="middle" class="gauge-sub" id="gauge-cap">
+                  of 20.0 ε budget
+                </text>
+              </svg>
+              <div class="gauge-stats mono">
+                <div><span>Releases</span><strong id="stat-releases">0</strong></div>
+                <div><span>δ target</span><strong id="stat-delta">1e-5</strong></div>
+                <div><span>Model fingerprint</span><strong id="stat-fp">—</strong></div>
+              </div>
+            </div>
+
+            <form id="policy-form" class="form-stack">
+              <h3>Local Policy Floor (<code>node_config.toml</code>)</h3>
+              <p class="muted">
+                Enforced locally before data is touched. A server can tighten these limits, never loosen them.
+              </p>
+              <div class="field-row">
+                <label class="field">
+                  <span>Max total ε</span>
+                  <input id="pol-eps" type="number" step="any" min="0.1" value="20" required />
+                </label>
+                <label class="field">
+                  <span>Min noise σ</span>
+                  <input id="pol-sigma" type="number" step="any" min="0.1" value="4" required />
+                </label>
+                <label class="field">
+                  <span>Max δ</span>
+                  <input id="pol-delta" type="number" step="any" min="0.0000001" max="0.99" value="0.00001" required />
+                </label>
+                <label class="field">
+                  <span>Clip norm C</span>
+                  <input id="pol-clip" type="number" step="any" min="0.001" value="0.05" required />
+                </label>
+              </div>
+              <label class="field">
+                <span>Allowed backends (comma-separated)</span>
+                <input id="pol-backends" type="text" value="acestep,toy" required />
+              </label>
+              <div class="btn-row">
+                <button type="submit" class="btn btn-primary" id="btn-save-policy">
+                  Save Local Policy
+                </button>
+              </div>
+            </form>
+          </article>
+
+          <article class="deck">
+            <header class="deck-head">
+              <div>
+                <h2>Live Flower Federation &amp; Local Round</h2>
+                <p class="muted">
+                  Join a remote SuperLink with TLS + ECDSA P-384 auth, or run a local CPU toy DP round.
+                </p>
+              </div>
+              <span class="status-tag" id="fed-status-tag">Not joined</span>
+            </header>
+
+            <div class="identity-box">
+              <div class="btn-row">
+                <button type="button" class="btn btn-subtle" id="btn-ensure-identity">
+                  Create / Verify ECDSA Identity Key
+                </button>
+                <button type="button" class="btn btn-primary" id="btn-demo-round">
+                  Run Local Toy DP Round
+                </button>
+              </div>
+              <pre class="key-preview mono" id="pubkey-view" hidden></pre>
+            </div>
+
+            <form id="join-form" class="form-stack">
+              <div class="field-row">
+                <label class="field">
+                  <span>SuperLink (host:port)</span>
+                  <input id="fed-superlink" type="text" value="127.0.0.1:9092" required />
+                </label>
+                <label class="field">
+                  <span>Local runtime port</span>
+                  <input id="fed-port" type="number" min="1" max="65535" value="9094" required />
+                </label>
+              </div>
+              <label class="field">
+                <span>Server CA certificate path</span>
+                <input id="fed-ca" type="text" placeholder="/path/to/ca.crt" />
+              </label>
+              <label class="checkbox-row">
+                <input id="fed-insecure" type="checkbox" />
+                <span>Local testing only (no TLS, no SuperNode auth)</span>
+              </label>
+              <div class="btn-row">
+                <button type="submit" class="btn btn-primary" id="btn-join-fed">Join Federation</button>
+                <button type="button" class="btn btn-danger" id="btn-leave-fed" disabled>
+                  Leave Federation
+                </button>
+              </div>
+            </form>
+
+            <div class="console-wrap">
+              <div class="console-head">
+                <strong>Device Activity Log</strong>
+                <button type="button" class="btn btn-subtle btn-sm" id="btn-refresh-logs">Refresh logs</button>
+              </div>
+              <pre class="console mono" id="activity-log">Ready.</pre>
+            </div>
+          </article>
+        </div>
+
+        <article class="deck">
+          <header class="deck-head">
+            <h2>Local Training Round History</h2>
+            <p class="muted">Read from <code>state/train_log.jsonl</code> — losses never leave this device.</p>
+          </header>
+          <div class="table-scroll">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Round</th>
+                  <th>Loss (local)</th>
+                  <th>Pre-clip norm</th>
+                  <th>σ</th>
+                  <th>Cumulative ε</th>
+                  <th>Elapsed</th>
+                </tr>
+              </thead>
+              <tbody id="rounds-tbody">
+                <tr><td colspan="6" class="muted">No rounds recorded yet.</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </article>
+      </section>
+    </main>
+
+    <script type="module" src="/static/app.js"></script>
+  </body>
+</html>
