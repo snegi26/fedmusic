@@ -174,9 +174,22 @@ def dataset_json(tracks: Sequence[FmaTrack], split: str) -> dict[str, object]:
 
 
 def write_partition(
-    splits: Sequence[ClientSplit], audio_dir: Path, out_dir: Path, copy: bool = False
+    splits: Sequence[ClientSplit],
+    audio_dir: Path,
+    out_dir: Path,
+    copy: bool = False,
+    *,
+    metadata_dir: Path | None = None,
+    subset: str | None = None,
+    group_by: str | None = None,
+    tracks_per_client: int | None = None,
+    eval_fraction: float | None = None,
+    seed: int | None = None,
 ) -> Path:
+    from fedlora_music.reproducibility import build_provenance, dataset_checksum, file_sha256
+
     out_dir.mkdir(parents=True, exist_ok=True)
+    checksum_entries: list[tuple[str, Path]] = []
     for split in splits:
         client_dir = out_dir / split.name
         for name, tracks in (("train", split.train), ("eval", split.eval)):
@@ -190,13 +203,41 @@ def write_partition(
                     shutil.copy2(src, dst)
                 else:
                     dst.symlink_to(src.resolve())
+                checksum_entries.append((f"{split.name}/{name}/{t.track_id:06d}.mp3", src))
             (client_dir / f"{name}.json").write_text(
                 json.dumps(dataset_json(tracks, name), indent=2), encoding="utf-8"
             )
+
+    metadata_hashes: dict[str, str] = {}
+    if metadata_dir is not None:
+        for fname in ("tracks.csv", "genres.csv"):
+            fpath = metadata_dir / fname
+            if fpath.is_file():
+                metadata_hashes[fname] = file_sha256(fpath)
+
+    provenance = build_provenance(
+        dataset={
+            "kind": "fma",
+            "subset": subset or "unknown",
+            "track_count": len(checksum_entries),
+            "dataset_sha256": dataset_checksum(checksum_entries),
+            "metadata_sha256": metadata_hashes,
+        },
+        preprocessing={
+            "group_by": group_by,
+            "num_clients": len(splits),
+            "tracks_per_client": tracks_per_client,
+            "eval_fraction": eval_fraction,
+            "copy_audio": copy,
+        },
+        seeds={"partition": seed},
+    )
+
     summary = out_dir / "partition.json"
     summary.write_text(
         json.dumps(
             {
+                "provenance": provenance,
                 "clients": [
                     {
                         "name": s.name,
@@ -205,7 +246,7 @@ def write_partition(
                         "eval": [asdict(t) for t in s.eval],
                     }
                     for s in splits
-                ]
+                ],
             },
             indent=2,
         ),
@@ -230,10 +271,11 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--copy", action="store_true", help="Copy audio instead of symlinking")
     args = ap.parse_args(argv)
 
+    metadata_dir = args.metadata_dir.expanduser().resolve()
     audio_dir = args.audio_dir.expanduser().resolve()
     tracks = [
         t
-        for t in read_tracks(args.metadata_dir.expanduser().resolve(), args.subset)
+        for t in read_tracks(metadata_dir, args.subset)
         if audio_path(audio_dir, t.track_id).is_file()
     ]
     splits = partition(
@@ -244,7 +286,18 @@ def main(argv: list[str] | None = None) -> int:
         args.eval_fraction,
         args.seed,
     )
-    summary = write_partition(splits, audio_dir, args.out_dir.expanduser().resolve(), args.copy)
+    summary = write_partition(
+        splits,
+        audio_dir,
+        args.out_dir.expanduser().resolve(),
+        args.copy,
+        metadata_dir=metadata_dir,
+        subset=args.subset,
+        group_by=args.group_by,
+        tracks_per_client=args.tracks_per_client,
+        eval_fraction=args.eval_fraction,
+        seed=args.seed,
+    )
     for s in splits:
         print(f"{s.name}: {s.group} ({len(s.train)} train, {len(s.eval)} eval)")
     print(summary)

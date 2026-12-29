@@ -436,7 +436,9 @@ fedlora-benchmark --bench-dir ../fedlora-bench --model-root ../ACE-Step-1.5 \
 The benchmark needs the `fedlora-sim` connection from `flwr-config.example.toml`; it
 sets the number of SuperNodes itself. Each stage skips work that is already done, so an
 interrupted run can be restarted, and `--stages report` rebuilds the tables alone.
-Results go to `../fedlora-bench/results.md` and `results.csv`: per noise level σ and
+Results go to `../fedlora-bench/results.md`, `results.csv`, `results.json` (with dataset
+checksums, preprocessing provenance, variant comparisons, and privacy–utility trade-offs),
+and `plots/{privacy_utility,variant_comparison}.svg`: per noise level σ and
 variant, the ε each client spent, the mean of each metric above, and:
 
 - `personalization_gap`: mean distance from a client's generations to the *other*
@@ -445,6 +447,7 @@ variant, the ε each client spent, the mean of each metric above, and:
 - `personalization_top1`: share of clients whose generations are closest to their own songs.
 
 These two exist only in simulation, where one machine holds every client's held-out songs.
+Published reproducible baselines live in [benchmarks/baselines/](benchmarks/baselines/README.md).
 
 Cost: each σ is a full federated training run, and evaluation generates
 `prompts × samples-per-prompt` clips per variant per client. Start with 2 clients,
@@ -458,8 +461,11 @@ shuffled genres (a `mix` sweep), and the same music on simulated recording media
 (1920s shellac, 1950s tape, 1970s vinyl, 1980s cassette) to separate the sound of an
 era from its musical style. Besides the CLAP style metrics, the report measures
 whether generated audio picks up each client's era signature (bandwidth, noise,
-crackle, stereo). Definitions live in `experiments/*.toml`, and your own collection
-works too. See [experiments/README.md](experiments/README.md).
+crackle, stereo) and emits `summary.json`, `results.csv`, `era_features.csv`,
+`plots/*.svg`, and SHA-256 dataset provenance. Definitions live in `experiments/*.toml`,
+and your own collection works too. See [experiments/README.md](experiments/README.md)
+(expected metrics per experiment) and `env/smoke-experiments.sh` (offline CI check for
+all supplied definitions).
 
 ```bash
 fedlora-experiment synth --out ../synth-music                       # no download needed
