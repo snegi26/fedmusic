@@ -80,3 +80,64 @@ def test_read_status_spans_models(tmp_path: Path) -> None:
     # Epsilon is the latest total across models; the loss is the chosen model's.
     assert (st.rounds, st.epsilon, st.last_loss) == (3, 4.1, 0.5)
     assert s.model_dir == s.data / "models" / "acestep" / "acestep-v15-turbo"
+
+
+def test_ui_settings_resilient_loading_validation_and_doctor_cmd(tmp_path: Path) -> None:
+    import os
+
+    from fedlora_music_ui.settings import doctor_cmd
+
+    # Corrupt settings JSON falls back to defaults without crashing.
+    bad = tmp_path / "settings.json"
+    bad.write_text("{corrupt", encoding="utf-8")
+    assert Settings.load(bad) == Settings()
+
+    # Corrupt ledger & trailing partial train_log line do not crash read_status.
+    data = tmp_path / "client"
+    (data / "state").mkdir(parents=True)
+    (data / "state" / "privacy_ledger.json").write_text("{bad", encoding="utf-8")
+    log_dir = data / "models" / "toy" / "tiny" / "state"
+    log_dir.mkdir(parents=True)
+    (log_dir / "train_log.jsonl").write_text(
+        '{"ts": 1.0, "epsilon": 2.0, "loss": 0.9}\n{truncated\n', encoding="utf-8"
+    )
+    s_toy = Settings(data_dir=str(data), model_backend="toy")
+    st = read_status(s_toy)
+    assert st.rounds == 0 and st.epsilon == 2.0 and st.last_loss == 0.9
+    assert "--model-root" not in s_toy.model_args()
+
+    # Invalid superlink format, privacy bounds, and permissive key are flagged by problems("join").
+    py = tmp_path / "python"
+    py.write_text("", encoding="utf-8")
+    (tmp_path / "flower-supernode").write_text("", encoding="utf-8")
+    ca = tmp_path / "ca.crt"
+    ca.write_text("cert", encoding="utf-8")
+    (data / "models" / "toy" / "tiny" / "tensors").mkdir(parents=True)
+    (data / "keys").mkdir(parents=True)
+    priv = data / "keys" / "supernode_key"
+    priv.write_text("secret", encoding="utf-8")
+    if os.name == "posix":
+        os.chmod(priv, 0o644)
+
+    s_bad = Settings(
+        python=str(py),
+        data_dir=str(data),
+        model_backend="toy",
+        superlink="not-a-host-port",
+        ca_cert=str(ca),
+        epsilon_budget=0.0,
+        min_noise_multiplier=0.0,
+        max_dp_delta=1.5,
+        runtime_port=70000,
+    )
+    probs = "\n".join(s_bad.problems("join"))
+    assert "host:port" in probs
+    assert "Local runtime port" in probs
+    assert "Max total" in probs
+    assert "Minimum noise" in probs
+    assert "Max δ" in probs
+    if os.name == "posix":
+        assert "chmod 600" in probs
+
+    cmd = doctor_cmd(s_bad)
+    assert "-m" in cmd and "fedlora_music.doctor" in cmd and "--client-dir" in cmd

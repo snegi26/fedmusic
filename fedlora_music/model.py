@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 import logging
 from dataclasses import dataclass
 from functools import lru_cache
@@ -32,6 +33,22 @@ def select_device() -> torch.device:
     return torch.device("cpu")
 
 
+def release_accelerator_memory(device: torch.device | None = None) -> None:
+    """Reclaim Python objects and cached CUDA/MPS allocations between rounds."""
+    gc.collect()
+    dtype = device.type if device is not None else None
+    if (dtype is None or dtype == "cuda") and torch.cuda.is_available():
+        torch.cuda.empty_cache()
+    if (
+        (dtype is None or dtype == "mps")
+        and getattr(torch.backends, "mps", None)
+        and torch.backends.mps.is_available()
+        and hasattr(torch, "mps")
+        and hasattr(torch.mps, "empty_cache")
+    ):
+        torch.mps.empty_cache()
+
+
 def load_base_with_adapters(spec: ModelSpec, device: torch.device, precision: str) -> nn.Module:
     """The backend's base model with the ``global`` and ``personal`` adapters added."""
     if spec.adapters is None:
@@ -52,3 +69,9 @@ def get_runtime(spec: ModelSpec) -> Runtime:
     dtype = {"bf16": torch.bfloat16, "fp16": torch.float16}.get(precision, torch.float32)
     logger.info("Runtime ready: %s on %s (%s)", backend.key, device, dtype)
     return Runtime(model=model, device=device, dtype=dtype, backend=backend)
+
+
+def clear_runtime_cache() -> None:
+    """Evict cached runtimes and release device memory."""
+    get_runtime.cache_clear()
+    release_accelerator_memory()

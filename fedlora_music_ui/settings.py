@@ -34,14 +34,19 @@ class Settings:
     def load(cls, path: Path) -> Settings:
         if not path.is_file():
             return cls()
-        raw = json.loads(path.read_text())
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return cls()
+        if not isinstance(raw, dict):
+            return cls()
         known = {f.name for f in fields(cls)}
         return cls(**{k: v for k, v in raw.items() if k in known})
 
     def save(self, path: Path) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(asdict(self), indent=2))
+        tmp.write_text(json.dumps(asdict(self), indent=2), encoding="utf-8")
         tmp.replace(path)
 
     # -- derived paths -------------------------------------------------------
@@ -89,19 +94,20 @@ class Settings:
         return self.model_dir / "export" / "fused_adapter"
 
     def model_args(self) -> list[str]:
-        return [
-            "--model-backend", self.model_backend,
-            "--model-root", str(self.ace_root),
-            "--model-variant", self.variant,
-        ]  # fmt: skip
+        args = ["--model-backend", self.model_backend]
+        if self.ace_project_root:
+            args += ["--model-root", str(self.ace_root)]
+        if self.variant:
+            args += ["--model-variant", self.variant]
+        return args
 
     # -- validation ----------------------------------------------------------
     def problems(self, action: str) -> list[str]:
-        """Human-readable blockers for ``action`` in {prepare, identity, join, generate}."""
+        """Human-readable blockers for ``action`` in {doctor, prepare, identity, join, generate}."""
         out: list[str] = []
-        if not self.data_dir:
+        if not self.data_dir and action != "doctor":
             out.append("Choose a data folder.")
-        needs_model = action != "identity" and self.model_backend == "acestep"
+        needs_model = action not in {"identity", "doctor"} and self.model_backend == "acestep"
         if needs_model and not (self.ace_root / "checkpoints").is_dir():
             out.append("ACE-Step folder must contain 'checkpoints' (run acestep-download).")
         if not self.runtime_python.is_file():
@@ -113,13 +119,29 @@ class Settings:
                 out.append(f"flower-supernode not found next to {self.runtime_python}.")
             if not (self.model_dir / "tensors").is_dir():
                 out.append("Prepare your songs first.")
+            host, sep, port = self.superlink.rpartition(":")
+            if not (sep and host.strip() and port.isdigit() and 1 <= int(port) <= 65535):
+                out.append(
+                    "Server address must be in 'host:port' format (e.g. fl.example.org:9092)."
+                )
+            if not (1 <= int(self.runtime_port) <= 65535):
+                out.append("Local runtime port must be between 1 and 65535.")
             if not self.insecure:
                 if not Path(self.ca_cert).expanduser().is_file():
                     out.append("Choose the server's CA certificate (or enable local testing).")
                 if not self.private_key.is_file():
                     out.append("Create your identity key and send it to the operator.")
+                elif os.name == "posix" and (self.private_key.stat().st_mode & 0o077):
+                    out.append(
+                        f"Private key {self.private_key} has overly permissive permissions "
+                        f"(run `chmod 600 {self.private_key}`)."
+                    )
+            if self.epsilon_budget <= 0:
+                out.append("Max total ε must be > 0.")
             if self.min_noise_multiplier <= 0:
                 out.append("Minimum noise must be > 0.")
+            if not (0.0 < self.max_dp_delta < 1.0):
+                out.append("Max δ must be in (0, 1).")
         if action == "generate" and not (self.fused_adapter_dir / "adapter_config.json").is_file():
             out.append("No personalised model yet: join and complete at least one round.")
         return out
@@ -140,7 +162,7 @@ def write_node_config(s: Settings) -> Path:
     """Client-owned policy handed to the ClientApp via ``--node-config <file>.toml``."""
     lines = [
         f"data-dir = {_toml_str(str(s.data.resolve()))}",
-        f"model-root = {_toml_str(str(s.ace_root.resolve()))}",
+        *([f"model-root = {_toml_str(str(s.ace_root.resolve()))}"] if s.ace_project_root else []),
         # Run only the model this client set up, whatever the operator asks for.
         f"allowed-backends = {_toml_str(s.model_backend)}",
         f"epsilon-budget = {float(s.epsilon_budget)!r}",
@@ -148,8 +170,23 @@ def write_node_config(s: Settings) -> Path:
         f"max-dp-delta = {float(s.max_dp_delta)!r}",
     ]
     s.data.mkdir(parents=True, exist_ok=True)
-    s.node_config_path.write_text("\n".join(lines) + "\n")
+    tmp = s.node_config_path.with_suffix(".tmp")
+    tmp.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    tmp.replace(s.node_config_path)
     return s.node_config_path
+
+
+def doctor_cmd(s: Settings) -> list[str]:
+    cmd = [str(s.runtime_python), "-m", "fedlora_music.doctor"]
+    if s.model_backend == "acestep" and s.ace_project_root:
+        cmd += ["--model-root", str(s.ace_root)]
+        if s.variant:
+            cmd += ["--model-variant", s.variant]
+    if s.data_dir:
+        cmd += ["--client-dir", str(s.data)]
+    if s.node_config_path.is_file():
+        cmd += ["--node-config", str(s.node_config_path)]
+    return cmd
 
 
 def prepare_cmd(s: Settings) -> list[str]:
@@ -201,16 +238,44 @@ def read_status(s: Settings) -> Status:
     """Read local progress files only (no torch import).
 
     Rounds and epsilon cover every model this client has trained (the privacy ledger
-    is shared); the loss is the chosen model's.
+    is shared); the loss is the chosen model's. Tolerates partially written lines
+    so live refreshes never crash the UI.
     """
     ledger = s.data / "state" / "privacy_ledger.json"
-    rounds = len(json.loads(ledger.read_text())["noise_multipliers"]) if ledger.is_file() else 0
+    rounds = 0
+    if ledger.is_file():
+        try:
+            rounds = len(
+                json.loads(ledger.read_text(encoding="utf-8")).get("noise_multipliers", [])
+            )
+        except (OSError, ValueError, TypeError):
+            rounds = 0
 
     def last_record(log: Path) -> dict:
-        lines = log.read_text().strip().splitlines() if log.is_file() else []
-        return json.loads(lines[-1]) if lines else {}
+        if not log.is_file():
+            return {}
+        try:
+            lines = log.read_text(encoding="utf-8").splitlines()
+        except OSError:
+            return {}
+        for line in reversed(lines):
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                rec = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(rec, dict):
+                return rec
+        return {}
 
-    latest = [last_record(p) for p in (s.data / "models").glob("*/*/state/train_log.jsonl")]
+    models_dir = s.data / "models"
+    latest = (
+        [last_record(p) for p in models_dir.glob("*/*/state/train_log.jsonl")]
+        if models_dir.is_dir()
+        else []
+    )
     latest = [r for r in latest if r]
     epsilon = (
         float(max(latest, key=lambda r: r.get("ts", 0.0)).get("epsilon", 0.0)) if latest else 0.0

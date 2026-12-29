@@ -89,3 +89,46 @@ def test_local_policy_empty_allowlist_blocks_all_backends() -> None:
 def test_client_store_resolve_requires_data_dir_or_partition_id(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="data-dir"):
         ClientStore.resolve(None, tmp_path, {})
+
+
+def test_train_spec_model_spec_and_fedlora_config_validation(run_config: dict[str, Any]) -> None:
+    with pytest.raises(ValueError, match="model-backend"):
+        ModelSpec(backend="  ", root=None, variant="")
+
+    with pytest.raises(ValueError, match="lora-dropout"):
+        AdapterSpec(("q_proj",), 4, 4, 2, 2, 1.0, True)
+
+    with pytest.raises(ValueError, match="dp-epsilon-budget"):
+        PrivacySpec(0.1, 1.0, 1e-5, 0.0)
+
+    with pytest.raises(ValueError, match="local-steps"):
+        FedLoRAConfig.from_run_config({**run_config, "local-steps": 0})
+
+    with pytest.raises(ValueError, match="batch-size"):
+        FedLoRAConfig.from_run_config({**run_config, "batch-size": 0})
+
+    with pytest.raises(ValueError, match="lr-global"):
+        FedLoRAConfig.from_run_config({**run_config, "lr-global": -1e-4})
+
+    with pytest.raises(ValueError, match="cfg-ratio"):
+        FedLoRAConfig.from_run_config({**run_config, "cfg-ratio": 1.5})
+
+    with pytest.raises(ValueError, match="num-server-rounds"):
+        FedLoRAConfig.from_run_config({**run_config, "num-server-rounds": 0})
+
+    with pytest.raises(ValueError, match="fraction-train"):
+        FedLoRAConfig.from_run_config({**run_config, "fraction-train": 0.0})
+
+    with pytest.raises(ValueError, match="min-available-nodes"):
+        FedLoRAConfig.from_run_config(
+            {**run_config, "min-train-nodes": 4, "min-available-nodes": 2}
+        )
+
+    with pytest.raises(ValueError, match="epsilon-budget"):
+        LocalPolicy(epsilon_budget=-1.0)
+
+    with pytest.raises(ValueError, match="min-noise-multiplier"):
+        LocalPolicy(min_noise_multiplier=-0.5)
+
+    with pytest.raises(ValueError, match="max-dp-delta"):
+        LocalPolicy(max_delta=0.0)

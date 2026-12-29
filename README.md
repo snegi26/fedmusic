@@ -289,7 +289,7 @@ work in node configs and on the command line.
 
 ## Run in deployment (one machine per client)
 
-Each client runs its own SuperNode on its own machine, with its own data folder and privacy limits. The operator never sees client files.
+Each client runs its own SuperNode on its own machine, with its own data folder and privacy limits. The operator never sees client files. For a consolidated comparison of local, gVisor sandbox, Cloud Hypervisor microVM, and production patterns—plus checkpoint resume (`resume = true`) and `fedlora-export` / `fedlora-import`—see [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md).
 
 **Client policy (node config) beats run config.** Every client passes a TOML file via `--node-config`:
 

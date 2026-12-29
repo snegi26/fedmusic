@@ -34,6 +34,8 @@ fedlora-fma-partition = "fedlora_music.benchmark.fma:main"
 fedlora-benchmark = "fedlora_music.benchmark.runner:main"
 fedlora-experiment = "fedlora_music.experiments.run:main"
 fedlora-doctor = "fedlora_music.doctor:main"
+fedlora-export = "fedlora_music.transfer:main_export"
+fedlora-import = "fedlora_music.transfer:main_import"
 
 # Third-party model backends register here (name = "module:Class"); clients must
 # still list them in their node config's `allowed-backends` before they run.
