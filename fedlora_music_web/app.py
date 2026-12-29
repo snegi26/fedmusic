@@ -11,7 +11,11 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from fedlora_music_web.service import LocalStudioService
-from fedlora_music_web.sharing import BudgetRefusedError, StyleLeakageError
+from fedlora_music_web.sharing import (
+    BudgetRefusedError,
+    SignatureTrustError,
+    StyleLeakageError,
+)
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 _LOCAL_ORIGINS = ("http://127.0.0.1", "http://localhost", "http://[::1]")
@@ -46,6 +50,7 @@ class SharePreviewRequest(BaseModel):
     sigma: float | None = None
     clip_norm: float | None = None
     delta: float | None = None
+    max_copy_similarity: float | None = Field(default=None, gt=0.0, le=1.0)
 
 
 class ShareExportRequest(BaseModel):
@@ -54,6 +59,17 @@ class ShareExportRequest(BaseModel):
     sigma: float | None = None
     clip_norm: float | None = None
     delta: float | None = None
+    sign: bool = True
+    max_copy_similarity: float | None = Field(default=None, gt=0.0, le=1.0)
+
+
+class TrustedPeerRequest(BaseModel):
+    name: str
+    public_key: str
+
+
+class ProfileRequest(BaseModel):
+    name: str
 
 
 class GenerateRequest(BaseModel):
@@ -63,6 +79,21 @@ class GenerateRequest(BaseModel):
     seed: int = 42
     variants: list[str] = Field(default_factory=lambda: ["base", "global", "personal", "fused"])
     adapter_scale: float = Field(default=1.0, ge=0.0, le=2.0)
+    global_scale: float = Field(default=1.0, ge=0.0, le=2.0)
+    personal_scale: float = Field(default=1.0, ge=0.0, le=2.0)
+
+
+class TrackMetaUpdate(BaseModel):
+    split: str = "train"
+    filename: str
+    caption: str = ""
+    lyrics: str = "[Instrumental]"
+
+
+class PrepareRequest(BaseModel):
+    split: str = "train"
+    audio_dir: str | None = None
+    max_duration: float = Field(default=240.0, ge=1.0, le=1800.0)
 
 
 def _is_local_origin(origin: str) -> bool:
@@ -76,7 +107,7 @@ def create_app(service: LocalStudioService | None = None) -> FastAPI:
         app_dir=Path.cwd(),
         model_backend="toy",
     )
-    app = FastAPI(title="FedLoRA Music Local Studio", version="0.1.0")
+    app = FastAPI(title="FedLoRA Music Local Studio", version="0.2.0")
     app.state.service = svc
 
     @app.middleware("http")
@@ -93,7 +124,12 @@ def create_app(service: LocalStudioService | None = None) -> FastAPI:
     def _run_or_http(fn: Any) -> Any:
         try:
             return fn()
-        except (StyleLeakageError, BudgetRefusedError, PermissionError) as exc:
+        except (
+            StyleLeakageError,
+            BudgetRefusedError,
+            SignatureTrustError,
+            PermissionError,
+        ) as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -162,6 +198,22 @@ def create_app(service: LocalStudioService | None = None) -> FastAPI:
     def post_demo_round() -> dict[str, Any]:
         return _run_or_http(svc.run_demo_round)
 
+    # -- trusted peers -------------------------------------------------------
+
+    @app.get("/api/peers")
+    def get_peers() -> dict[str, Any]:
+        return {"peers": svc.list_trusted_peers()}
+
+    @app.post("/api/peers")
+    def post_peer(req: TrustedPeerRequest) -> dict[str, Any]:
+        return _run_or_http(lambda: svc.add_trusted_peer(name=req.name, public_key=req.public_key))
+
+    @app.delete("/api/peers/{fingerprint:path}")
+    def delete_peer(fingerprint: str) -> dict[str, Any]:
+        return _run_or_http(lambda: svc.remove_trusted_peer(fingerprint))
+
+    # -- style-safe sharing --------------------------------------------------
+
     @app.post("/api/share/preview")
     def post_share_preview(req: SharePreviewRequest) -> dict[str, Any]:
         return _run_or_http(
@@ -170,6 +222,7 @@ def create_app(service: LocalStudioService | None = None) -> FastAPI:
                 sigma=req.sigma,
                 clip_norm=req.clip_norm,
                 delta=req.delta,
+                max_copy_similarity=req.max_copy_similarity,
             )
         )
 
@@ -182,6 +235,8 @@ def create_app(service: LocalStudioService | None = None) -> FastAPI:
                 sigma=req.sigma,
                 clip_norm=req.clip_norm,
                 delta=req.delta,
+                sign=req.sign,
+                max_copy_similarity=req.max_copy_similarity,
             )
         )
 
@@ -191,16 +246,31 @@ def create_app(service: LocalStudioService | None = None) -> FastAPI:
         return FileResponse(path, media_type="application/gzip", filename=path.name)
 
     @app.post("/api/share/verify")
-    async def post_share_verify(bundle: Annotated[UploadFile, File()]) -> dict[str, Any]:
+    async def post_share_verify(
+        bundle: Annotated[UploadFile, File()],
+        require_signed: Annotated[bool, Form()] = False,
+        require_trusted: Annotated[bool, Form()] = False,
+    ) -> dict[str, Any]:
         data = await bundle.read()
         fname = bundle.filename or "bundle.tar.gz"
-        return _run_or_http(lambda: svc.verify_uploaded_bundle(data, fname))
+        return _run_or_http(
+            lambda: svc.verify_uploaded_bundle(
+                data,
+                fname,
+                require_signed=require_signed,
+                require_trusted=require_trusted,
+            )
+        )
 
     @app.post("/api/share/merge")
     async def post_share_merge(
         bundles: Annotated[list[UploadFile], File()],
         install_to_client: Annotated[bool, Form()] = True,
         allow_mismatch: Annotated[bool, Form()] = False,
+        method: Annotated[str, Form()] = "mean",
+        trim_ratio: Annotated[float, Form()] = 0.2,
+        require_signed: Annotated[bool, Form()] = False,
+        require_trusted: Annotated[bool, Form()] = False,
     ) -> dict[str, Any]:
         loaded = [(f.filename or f"peer-{i}.tar.gz", await f.read()) for i, f in enumerate(bundles)]
         return _run_or_http(
@@ -208,8 +278,32 @@ def create_app(service: LocalStudioService | None = None) -> FastAPI:
                 loaded,
                 install_to_client=install_to_client,
                 allow_mismatch=allow_mismatch,
+                method=method,
+                trim_ratio=trim_ratio,
+                require_signed=require_signed,
+                require_trusted=require_trusted,
             )
         )
+
+    # -- personal style profiles ---------------------------------------------
+
+    @app.get("/api/profiles")
+    def get_profiles() -> dict[str, Any]:
+        return _run_or_http(svc.list_profiles)
+
+    @app.post("/api/profiles")
+    def post_profile(req: ProfileRequest) -> dict[str, Any]:
+        return _run_or_http(lambda: svc.save_profile(req.name))
+
+    @app.post("/api/profiles/activate")
+    def post_activate_profile(req: ProfileRequest) -> dict[str, Any]:
+        return _run_or_http(lambda: svc.activate_profile(req.name))
+
+    @app.delete("/api/profiles/{name}")
+    def delete_profile(name: str) -> dict[str, Any]:
+        return _run_or_http(lambda: svc.delete_profile(name))
+
+    # -- A/B listening studio ------------------------------------------------
 
     @app.post("/api/studio/generate")
     def post_studio_generate(req: GenerateRequest) -> dict[str, Any]:
@@ -221,6 +315,8 @@ def create_app(service: LocalStudioService | None = None) -> FastAPI:
                 seed=req.seed,
                 variants=req.variants,
                 adapter_scale=req.adapter_scale,
+                global_scale=req.global_scale,
+                personal_scale=req.personal_scale,
             )
         )
 
@@ -233,5 +329,53 @@ def create_app(service: LocalStudioService | None = None) -> FastAPI:
         path = _run_or_http(lambda: svc.resolve_audio_path(run_id, variant, filename))
         media = "audio/flac" if path.suffix.lower() == ".flac" else "audio/wav"
         return FileResponse(path, media_type=media, filename=path.name)
+
+    # -- zero-CLI library & prep ---------------------------------------------
+
+    @app.get("/api/library")
+    def get_library() -> dict[str, Any]:
+        return _run_or_http(svc.list_library)
+
+    @app.post("/api/library/upload")
+    async def post_library_upload(
+        tracks: Annotated[list[UploadFile], File()],
+        split: Annotated[str, Form()] = "train",
+        caption: Annotated[str, Form()] = "",
+        lyrics: Annotated[str, Form()] = "[Instrumental]",
+    ) -> dict[str, Any]:
+        loaded = [(f.filename or f"track-{i}.wav", await f.read()) for i, f in enumerate(tracks)]
+        return _run_or_http(
+            lambda: svc.upload_library_tracks(
+                loaded,
+                split=split,
+                caption=caption,
+                lyrics=lyrics,
+            )
+        )
+
+    @app.put("/api/library/track")
+    def put_library_track(req: TrackMetaUpdate) -> dict[str, Any]:
+        return _run_or_http(
+            lambda: svc.update_library_track(
+                split=req.split,
+                filename=req.filename,
+                caption=req.caption,
+                lyrics=req.lyrics,
+            )
+        )
+
+    @app.delete("/api/library/track/{split}/{filename}")
+    def delete_library_track(split: str, filename: str) -> dict[str, Any]:
+        return _run_or_http(lambda: svc.delete_library_track(split=split, filename=filename))
+
+    @app.post("/api/library/prepare")
+    def post_library_prepare(req: PrepareRequest) -> dict[str, Any]:
+        return _run_or_http(
+            lambda: svc.prepare_library(
+                split=req.split,
+                audio_dir=req.audio_dir,
+                max_duration=req.max_duration,
+            )
+        )
 
     return app

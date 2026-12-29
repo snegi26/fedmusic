@@ -6,7 +6,7 @@
     <title>FedLoRA Music — Local Federated Studio</title>
     <meta
       name="description"
-      content="Vendor-neutral local web studio for federated LoRA music personalization, A/B listening, and style-safe differential privacy weight sharing."
+      content="Vendor-neutral local web studio for federated LoRA music personalization, zero-CLI audio prep, A/B listening, and signed style-safe DP weight sharing."
     />
     <link
       rel="icon"
@@ -92,6 +92,16 @@
           type="button"
           class="tab"
           role="tab"
+          id="tab-btn-library"
+          aria-selected="false"
+          data-tab="library"
+        >
+          Library &amp; Prep
+        </button>
+        <button
+          type="button"
+          class="tab"
+          role="tab"
           id="tab-btn-privacy"
           aria-selected="false"
           data-tab="privacy"
@@ -117,15 +127,15 @@
               musical style), and <code>fused</code> inference weights stay strictly local.
             </p>
           </div>
-          <div class="boundary-divider" aria-hidden="true">→ DP Gate →</div>
+          <div class="boundary-divider" aria-hidden="true">→ DP + ECDSA →</div>
           <div class="boundary-zone boundary-shared">
             <div class="zone-header">
               <span class="zone-tag zone-tag-safe">Style-safe shareable</span>
-              <strong>DP-sanitized global prior only</strong>
+              <strong>Signed DP global prior only</strong>
             </div>
             <p>
               Only <code>global</code> LoRA-B weights cross this boundary after L2 clipping (C),
-              Gaussian noise N(0, (σC)²), ledger accounting, and SHA-256 verification.
+              Gaussian noise N(0, (σC)²), ledger accounting, ECDSA P-384 signing, and SHA-256 verification.
             </p>
           </div>
         </div>
@@ -161,11 +171,28 @@
                   <span>Clip norm C</span>
                   <input id="share-clip" name="clip_norm" type="number" step="any" min="0.001" value="0.05" />
                 </label>
+                <label class="field">
+                  <span>Copy-gate ceiling (optional)</span>
+                  <input
+                    id="share-copy-gate"
+                    name="max_copy_similarity"
+                    type="number"
+                    step="any"
+                    min="0.05"
+                    max="1.0"
+                    placeholder="e.g. 0.90"
+                  />
+                </label>
               </div>
+
+              <label class="checkbox-row">
+                <input id="share-sign" type="checkbox" checked />
+                <span>Sign bundle with this device's ECDSA P-384 identity key</span>
+              </label>
 
               <div class="preview-box" id="share-preview-box">
                 <div class="preview-row">
-                  <span>Budget check</span>
+                  <span>Budget &amp; leakage check</span>
                   <strong id="prev-status">Loading preview…</strong>
                 </div>
                 <div class="preview-metrics">
@@ -213,8 +240,8 @@
               <div>
                 <h2>Verify &amp; Merge Peer Global Bundles</h2>
                 <p class="muted">
-                  Audit incoming <code>.tar.gz</code> bundles for zero personal tensors, SHA-256
-                  integrity, and combine 1+ peers via uniform FedAvg without a central server.
+                  Audit incoming <code>.tar.gz</code> bundles for zero personal tensors, ECDSA
+                  signatures, and combine 1+ peers via Byzantine-robust aggregation.
                 </p>
               </div>
             </header>
@@ -225,17 +252,38 @@
               <p class="muted" id="bundle-file-list">No bundles selected</p>
             </div>
 
-            <label class="checkbox-row">
-              <input id="merge-install" type="checkbox" checked />
-              <span>Install merged global prior locally and re-fuse with my private personal style</span>
-            </label>
+            <div class="field-row">
+              <label class="field">
+                <span>Peer aggregation method</span>
+                <select id="merge-method">
+                  <option value="mean">Uniform Mean (FedAvg)</option>
+                  <option value="median">Coordinate Median (Byzantine-robust)</option>
+                  <option value="trimmed_mean">Trimmed Mean (20% outlier trim)</option>
+                </select>
+              </label>
+            </div>
+
+            <div class="check-stack">
+              <label class="checkbox-row">
+                <input id="merge-install" type="checkbox" checked />
+                <span>Install merged global prior locally and re-fuse with my private personal style</span>
+              </label>
+              <label class="checkbox-row">
+                <input id="merge-require-signed" type="checkbox" />
+                <span>Require valid ECDSA P-384 signature on every bundle</span>
+              </label>
+              <label class="checkbox-row">
+                <input id="merge-require-trusted" type="checkbox" />
+                <span>Require signer to be in my Trusted Peers registry</span>
+              </label>
+            </div>
 
             <div class="btn-row">
               <button type="button" class="btn btn-subtle" id="btn-verify-bundle">
                 Audit First Bundle
               </button>
               <button type="button" class="btn btn-primary" id="btn-merge-bundles">
-                Verify &amp; Uniform FedAvg Merge
+                Verify &amp; Merge Peer Bundles
               </button>
             </div>
 
@@ -247,6 +295,45 @@
             </div>
           </article>
         </div>
+
+        <article class="deck">
+          <header class="deck-head">
+            <div>
+              <h2>Trusted Peers Registry (<code>trusted_peers.json</code>)</h2>
+              <p class="muted">
+                Pin collaborators' OpenSSH ECDSA P-384 public keys locally to authenticate signed peer bundles.
+              </p>
+            </div>
+            <button type="button" class="btn btn-subtle btn-sm" id="btn-trust-self">
+              Trust This Device's Key
+            </button>
+          </header>
+
+          <form id="peer-form" class="form-stack">
+            <div class="field-row">
+              <label class="field">
+                <span>Peer nickname</span>
+                <input id="peer-name" type="text" placeholder="e.g. Studio B — Alice" required />
+              </label>
+              <label class="field field-wide">
+                <span>OpenSSH ECDSA public key</span>
+                <input
+                  id="peer-pubkey"
+                  type="text"
+                  placeholder="ecdsa-sha2-nistp384 AAAAE2VjZHNh..."
+                  required
+                />
+              </label>
+            </div>
+            <div class="btn-row">
+              <button type="submit" class="btn btn-primary btn-sm" id="btn-add-peer">Add Trusted Peer</button>
+            </div>
+          </form>
+
+          <div class="session-list" id="trusted-peers-list">
+            <p class="muted">No trusted peers added yet.</p>
+          </div>
+        </article>
       </section>
 
       <!-- TAB 2: A/B LISTENING STUDIO -->
@@ -257,11 +344,30 @@
               <h2>Generate &amp; Compare Variants Side-by-Side</h2>
               <p class="muted">
                 Render the exact same prompt and seed across <code>base</code>, <code>global</code>,
-                <code>personal</code>, and <code>fused</code> adapters locally to hear style transfer.
+                <code>personal</code>, and <code>fused</code> adapters locally with live Global/Personal blending.
               </p>
             </div>
             <div class="adapter-pills" id="studio-adapter-pills"></div>
           </header>
+
+          <div class="profile-bar">
+            <label class="field">
+              <span>Active Personal Style Profile (local only)</span>
+              <select id="profile-select"></select>
+            </label>
+            <div class="profile-save">
+              <label class="field">
+                <span>Snapshot current style as profile</span>
+                <input id="profile-new-name" type="text" placeholder="e.g. ambient-synth" />
+              </label>
+              <div class="btn-row">
+                <button type="button" class="btn btn-subtle btn-sm" id="btn-save-profile">Save Profile</button>
+                <button type="button" class="btn btn-danger btn-sm" id="btn-delete-profile" disabled>
+                  Delete
+                </button>
+              </div>
+            </div>
+          </div>
 
           <form id="studio-form" class="form-stack">
             <label class="field">
@@ -288,9 +394,20 @@
                 <span>Seed</span>
                 <input id="st-seed" name="seed" type="number" step="1" value="42" />
               </label>
+            </div>
+
+            <div class="field-row">
               <label class="field">
-                <span>Adapter scale (<span id="st-scale-val" class="mono">1.0</span>)</span>
+                <span>Overall adapter scale (<span id="st-scale-val" class="mono">1.0</span>)</span>
                 <input id="st-scale" name="adapter_scale" type="range" min="0" max="2" step="0.1" value="1.0" />
+              </label>
+              <label class="field">
+                <span>Fused Global prior blend (<span id="st-gscale-val" class="mono">1.0</span>)</span>
+                <input id="st-gscale" name="global_scale" type="range" min="0" max="2" step="0.1" value="1.0" />
+              </label>
+              <label class="field">
+                <span>Fused Personal style blend (<span id="st-pscale-val" class="mono">1.0</span>)</span>
+                <input id="st-pscale" name="personal_scale" type="range" min="0" max="2" step="0.1" value="1.0" />
               </label>
             </div>
 
@@ -335,7 +452,140 @@
         </article>
       </section>
 
-      <!-- TAB 3: PRIVACY & TRAINING -->
+      <!-- TAB 3: ZERO-CLI LIBRARY & PREP -->
+      <section class="panel" id="panel-library" role="tabpanel" aria-labelledby="tab-btn-library">
+        <div class="two-col">
+          <article class="deck">
+            <header class="deck-head">
+              <div>
+                <h2>Local Audio Library</h2>
+                <p class="muted">
+                  Import tracks directly in the browser — audio files and encoded <code>.pt</code>
+                  tensors never leave your client directory.
+                </p>
+              </div>
+              <span class="lock-note">100% On-Device</span>
+            </header>
+
+            <form id="library-upload-form" class="form-stack">
+              <div class="field-row">
+                <label class="field">
+                  <span>Dataset split</span>
+                  <select id="lib-split">
+                    <option value="train">train (used for local LoRA updates)</option>
+                    <option value="eval">eval (held out for local evaluation)</option>
+                  </select>
+                </label>
+              </div>
+
+              <div class="dropzone" id="lib-dropzone">
+                <input id="lib-files" type="file" accept=".wav,.flac,.mp3,.ogg,.m4a" multiple />
+                <p class="dropzone-title">Drop local audio files here (.wav, .flac, .mp3, .ogg, .m4a)</p>
+                <p class="muted" id="lib-file-list">No audio files selected</p>
+              </div>
+
+              <div class="field-row">
+                <label class="field">
+                  <span>Default caption (blank = filename)</span>
+                  <input id="lib-caption" type="text" placeholder="e.g. warm acoustic folk guitar" />
+                </label>
+                <label class="field">
+                  <span>Default lyrics / tags</span>
+                  <input id="lib-lyrics" type="text" value="[Instrumental]" />
+                </label>
+              </div>
+
+              <div class="btn-row">
+                <button type="submit" class="btn btn-primary" id="btn-lib-upload">
+                  Add to Local Library
+                </button>
+              </div>
+            </form>
+          </article>
+
+          <article class="deck">
+            <header class="deck-head">
+              <div>
+                <h2>Prepare Training &amp; Eval Tensors</h2>
+                <p class="muted">
+                  Encode local tracks into model-specific latent tensors (equivalent to <code>fedlora-prepare</code>).
+                </p>
+              </div>
+            </header>
+
+            <div class="preview-box">
+              <div class="preview-metrics">
+                <div>
+                  <span class="metric-label">Train tracks</span>
+                  <span class="metric-val mono" id="lib-train-tracks">0</span>
+                </div>
+                <div>
+                  <span class="metric-label">Prepared train .pt</span>
+                  <span class="metric-val mono" id="lib-train-tensors">0</span>
+                </div>
+                <div>
+                  <span class="metric-label">Eval tracks</span>
+                  <span class="metric-val mono" id="lib-eval-tracks">0</span>
+                </div>
+                <div>
+                  <span class="metric-label">Prepared eval .pt</span>
+                  <span class="metric-val mono" id="lib-eval-tensors">0</span>
+                </div>
+              </div>
+            </div>
+
+            <form id="library-prepare-form" class="form-stack">
+              <div class="field-row">
+                <label class="field">
+                  <span>Split to prepare</span>
+                  <select id="prep-split">
+                    <option value="train">train</option>
+                    <option value="eval">eval</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span>Max clip duration (s)</span>
+                  <input id="prep-max-dur" type="number" step="any" min="1" max="1800" value="240" />
+                </label>
+              </div>
+              <label class="field">
+                <span>Optional local audio folder override (leave blank to use uploaded library)</span>
+                <input id="prep-audio-dir" type="text" placeholder="/path/to/my_songs" />
+              </label>
+              <div class="btn-row">
+                <button type="submit" class="btn btn-primary" id="btn-run-prepare">
+                  Prepare Tensors Locally
+                </button>
+              </div>
+            </form>
+          </article>
+        </div>
+
+        <article class="deck">
+          <header class="deck-head">
+            <h2>Managed Local Tracks</h2>
+            <p class="muted">Stored privately inside <code>&lt;client_dir&gt;/library/</code>.</p>
+          </header>
+          <div class="table-scroll">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Split</th>
+                  <th>Filename</th>
+                  <th>Caption</th>
+                  <th>Size</th>
+                  <th>Action</th>
+                </tr>
+              </thead>
+              <tbody id="library-tbody">
+                <tr><td colspan="5" class="muted">No local tracks uploaded yet.</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </article>
+      </section>
+
+      <!-- TAB 4: PRIVACY & TRAINING -->
       <section class="panel" id="panel-privacy" role="tabpanel" aria-labelledby="tab-btn-privacy">
         <div class="two-col">
           <article class="deck">

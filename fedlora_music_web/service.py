@@ -33,6 +33,7 @@ from fedlora_music import evaluate as eval_mod
 from fedlora_music import identity as identity_mod
 from fedlora_music import prepare as prepare_mod
 from fedlora_music.adapters import StateDict, export_fused_adapter
+from fedlora_music.aggregation import AGGREGATION_METHODS
 from fedlora_music.backends import backend_class, backend_names, get_backend
 from fedlora_music.config import (
     BUILTIN_BACKENDS,
@@ -47,6 +48,7 @@ from fedlora_music.privacy import PrivacyLedger
 from fedlora_music.security import check_private_key_permissions, redact_secrets
 from fedlora_music.store import ClientStore, ModelStore
 from fedlora_music_web.sharing import (
+    TrustedPeerStore,
     export_safe_global_bundle,
     latest_copy_check,
     merge_global_bundles,
@@ -55,6 +57,7 @@ from fedlora_music_web.sharing import (
 )
 
 _SAFE_SEGMENT_CHARS = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-")
+_AUDIO_EXTS = frozenset({".wav", ".flac", ".mp3", ".ogg", ".m4a"})
 _DEFAULT_ADAPTERS = AdapterSpec(
     target_modules=("q_proj", "k_proj", "v_proj", "o_proj"),
     global_rank=16,
@@ -387,6 +390,12 @@ class LocalStudioService:
         key_path = self.cfg.client_dir / "keys" / identity_mod.KEY_NAME
         pub_path = self.cfg.client_dir / "keys" / f"{identity_mod.KEY_NAME}.pub"
         pub_text = pub_path.read_text(encoding="utf-8").strip() if pub_path.is_file() else None
+        key_fp: str | None = None
+        if pub_text:
+            try:
+                key_fp = identity_mod.public_key_fingerprint(pub_text)
+            except ValueError:
+                key_fp = None
         key_perms_ok = False
         if key_path.is_file():
             try:
@@ -399,6 +408,7 @@ class LocalStudioService:
             "hardware": hardware_info(),
             "available_backends": backend_names(),
             "builtin_backends": sorted(BUILTIN_BACKENDS),
+            "aggregation_methods": list(AGGREGATION_METHODS),
             "workspace": {
                 "client_dir": str(self.cfg.client_dir),
                 "server_output_dir": str(self.cfg.server_output_dir),
@@ -426,6 +436,12 @@ class LocalStudioService:
                     self.cfg.server_output_dir / "global_adapter.safetensors"
                 ).is_file(),
             },
+            "personal_profiles": {
+                "active": local.active_personal_profile(),
+                "profiles": local.list_personal_profiles(),
+            },
+            "trusted_peers": self.trusted_peers.list_peers(),
+            "library": self.list_library(),
             "copy_check": latest_copy_check(local),
             "federation": {
                 "joined": bool(self._node and self._node.running),
@@ -433,6 +449,7 @@ class LocalStudioService:
                 "has_identity": key_path.is_file(),
                 "key_permissions_ok": key_perms_ok,
                 "public_key": pub_text,
+                "key_fingerprint": key_fp,
             },
             "rounds": rounds_log,
             "studio_runs": self.list_studio_runs()[:8],
@@ -445,8 +462,9 @@ class LocalStudioService:
 
     def ensure_identity(self) -> dict[str, Any]:
         priv, pub = identity_mod.ensure_identity(self.cfg.client_dir / "keys")
-        self._log(f"SuperNode identity ready at {priv} (0600)")
-        return {"private_key_path": str(priv), "public_key": pub}
+        fp = identity_mod.public_key_fingerprint(pub)
+        self._log(f"SuperNode identity ready at {priv} (0600, {fp[:20]}...)")
+        return {"private_key_path": str(priv), "public_key": pub, "key_fingerprint": fp}
 
     def join_federation(
         self,
@@ -649,7 +667,26 @@ class LocalStudioService:
             self._log(f"Completed local demo DP round #{rnd} (cumulative eps={eps:.2f})")
             return {"round": rnd, "epsilon": eps, "overview": self.overview()}
 
-    # -- style-safe weight sharing -------------------------------------------
+    # -- style-safe weight sharing & trusted peers ---------------------------
+
+    @property
+    def trusted_peers(self) -> TrustedPeerStore:
+        return TrustedPeerStore(self.cfg.client_dir / "trusted_peers.json")
+
+    def list_trusted_peers(self) -> list[dict[str, Any]]:
+        return self.trusted_peers.list_peers()
+
+    def add_trusted_peer(self, *, name: str, public_key: str) -> dict[str, Any]:
+        entry = self.trusted_peers.add_peer(name=name, public_key=public_key)
+        self._log(f"Added trusted peer {entry['name']!r} ({entry['key_fingerprint'][:20]}...)")
+        return entry
+
+    def remove_trusted_peer(self, key_fingerprint: str) -> dict[str, Any]:
+        removed = self.trusted_peers.remove_peer(key_fingerprint)
+        if not removed:
+            raise FileNotFoundError(f"trusted peer not found: {key_fingerprint}")
+        self._log(f"Removed trusted peer {key_fingerprint[:20]}...")
+        return {"removed": True, "peers": self.list_trusted_peers()}
 
     def share_preview(
         self,
@@ -658,6 +695,7 @@ class LocalStudioService:
         sigma: float | None = None,
         clip_norm: float | None = None,
         delta: float | None = None,
+        max_copy_similarity: float | None = None,
     ) -> dict[str, Any]:
         policy, p_dict = self.read_policy()
         spec = PrivacySpec(
@@ -674,6 +712,7 @@ class LocalStudioService:
             privacy=spec,
             policy=policy,
             server_output_dir=self.cfg.server_output_dir,
+            max_copy_similarity=max_copy_similarity,
         )
 
     def share_export(
@@ -684,6 +723,8 @@ class LocalStudioService:
         sigma: float | None = None,
         clip_norm: float | None = None,
         delta: float | None = None,
+        sign: bool = True,
+        max_copy_similarity: float | None = None,
     ) -> dict[str, Any]:
         policy, p_dict = self.read_policy()
         spec = PrivacySpec(
@@ -707,9 +748,12 @@ class LocalStudioService:
             out_path=out_path,
             server_output_dir=self.cfg.server_output_dir,
             adapter_kind=adapter_kind,
+            sign=sign,
+            max_copy_similarity=max_copy_similarity,
         )
+        sig_note = "signed" if manifest.get("signature", {}).get("signed") else "unsigned"
         self._log(
-            f"Exported style-safe global bundle {bundle_path.name} "
+            f"Exported {sig_note} style-safe global bundle {bundle_path.name} "
             f"(sha256={manifest['bundle_sha256'][:12]}, "
             f"eps_after={manifest['privacy_receipt']['epsilon_after']:.2f})"
         )
@@ -727,7 +771,14 @@ class LocalStudioService:
             raise FileNotFoundError(f"export bundle not found: {safe_name}")
         return target
 
-    def verify_uploaded_bundle(self, content: bytes, filename: str) -> dict[str, Any]:
+    def verify_uploaded_bundle(
+        self,
+        content: bytes,
+        filename: str,
+        *,
+        require_signed: bool = False,
+        require_trusted: bool = False,
+    ) -> dict[str, Any]:
         meta = self.model_meta()
         with tempfile.NamedTemporaryFile(suffix=".tar.gz", delete=False) as tmp:
             tmp.write(content)
@@ -738,6 +789,9 @@ class LocalStudioService:
                 expected_model_key=meta["key"],
                 expected_fingerprint=meta["fingerprint"],
                 allow_mismatch=True,
+                trusted_peers=self.trusted_peers,
+                require_signed=require_signed,
+                require_trusted=require_trusted,
             )
             res["uploaded_filename"] = filename
             return res
@@ -750,6 +804,10 @@ class LocalStudioService:
         *,
         install_to_client: bool = True,
         allow_mismatch: bool = False,
+        method: str = "mean",
+        trim_ratio: float = 0.2,
+        require_signed: bool = False,
+        require_trusted: bool = False,
     ) -> dict[str, Any]:
         if not files:
             raise ValueError("upload at least one verified global adapter bundle")
@@ -770,6 +828,11 @@ class LocalStudioService:
                 expected_model_key=meta["key"],
                 expected_fingerprint=meta["fingerprint"],
                 allow_mismatch=allow_mismatch,
+                method=method,
+                trim_ratio=trim_ratio,
+                trusted_peers=self.trusted_peers,
+                require_signed=require_signed,
+                require_trusted=require_trusted,
             )
 
             # Optionally install into client global slot and re-fuse with personal adapter.
@@ -795,7 +858,7 @@ class LocalStudioService:
             receipt["installed_to_client"] = install_to_client
             receipt["re_fused_with_personal"] = re_fused
             self._log(
-                f"Merged {receipt['peer_count']} peer global bundle(s) via uniform FedAvg "
+                f"Merged {receipt['peer_count']} peer global bundle(s) via {method} "
                 f"(sha256={receipt['output_sha256'][:12]}, re_fused={re_fused})"
             )
             return receipt
@@ -816,6 +879,8 @@ class LocalStudioService:
         seed: int = 42,
         variants: Sequence[str] = ("base", "global", "personal", "fused"),
         adapter_scale: float = 1.0,
+        global_scale: float = 1.0,
+        personal_scale: float = 1.0,
     ) -> dict[str, Any]:
         clean_caption = caption.strip()
         if not clean_caption:
@@ -824,6 +889,10 @@ class LocalStudioService:
             raise ValueError("duration must be between 0.2 and 600 seconds")
         if not (0.0 <= adapter_scale <= 2.0):
             raise ValueError("adapter_scale must be between 0.0 and 2.0")
+        if not (0.0 <= global_scale <= 2.0):
+            raise ValueError("global_scale must be between 0.0 and 2.0")
+        if not (0.0 <= personal_scale <= 2.0):
+            raise ValueError("personal_scale must be between 0.0 and 2.0")
 
         req_variants = [v.strip() for v in variants if v.strip()]
         invalid = set(req_variants) - set(eval_mod.VARIANTS.keys())
@@ -860,11 +929,15 @@ class LocalStudioService:
                     adapter_stage = run_dir / "_adapters"
                     g_sd, p_sd = StateDict(g_state), StateDict(p_state)
                     for v in need_export:
+                        g_s = global_scale if v == "fused" else 1.0
+                        p_s = personal_scale if v == "fused" else 1.0
                         exported_dirs[v] = export_fused_adapter(
                             *eval_mod.variant_states(g_sd, p_sd, v),
                             spec.adapters,
                             adapter_stage / v,
                             root=backend.adapter_root,
+                            global_scale=g_s,
+                            personal_scale=p_s,
                         )
 
             for v in req_variants:
@@ -904,18 +977,21 @@ class LocalStudioService:
                 "run_id": run_id,
                 "created_at": datetime.now(UTC).isoformat(),
                 "model_key": backend.key,
+                "personal_profile": local.active_personal_profile(),
                 "caption": clean_caption,
                 "lyrics": lyrics,
                 "duration": duration,
                 "seed": seed,
                 "adapter_scale": adapter_scale,
+                "global_scale": global_scale,
+                "personal_scale": personal_scale,
                 "clips": clips,
                 "skipped": skipped,
             }
             (run_dir / "studio_run.json").write_text(json.dumps(record, indent=2), encoding="utf-8")
             self._log(
                 f"Generated {len(clips)} A/B clip(s) ({', '.join(c['variant'] for c in clips)}) "
-                f"for caption={clean_caption!r}"
+                f"for caption={clean_caption!r} (g={global_scale:g}, p={personal_scale:g})"
             )
             return record
 
@@ -940,3 +1016,235 @@ class LocalStudioService:
         if not target.is_relative_to(root) or not target.is_file():
             raise FileNotFoundError(f"audio clip not found: {r_seg}/{v_seg}/{f_seg}")
         return target
+
+    # -- multi-style personal adapter profiles (strictly local) --------------
+
+    def list_profiles(self) -> dict[str, Any]:
+        local = self.local_store()
+        return {
+            "active": local.active_personal_profile(),
+            "profiles": local.list_personal_profiles(),
+        }
+
+    def save_profile(self, name: str) -> dict[str, Any]:
+        with self._lock:
+            local = self.local_store()
+            local.save_personal_profile(name)
+            self._log(f"Saved personal style profile {name!r} (local only)")
+            return self.list_profiles()
+
+    def activate_profile(self, name: str) -> dict[str, Any]:
+        with self._lock:
+            local = self.local_store()
+            local.activate_personal_profile(name)
+            g_state = local.load_tensors(local.local_global_path)
+            p_state = local.load_tensors(local.personal_adapter_path)
+            if g_state is not None and p_state is not None:
+                spec = self.model_spec(with_adapters=True)
+                backend = get_backend(spec)
+                assert spec.adapters is not None
+                export_fused_adapter(
+                    g_state,
+                    p_state,
+                    spec.adapters,
+                    local.fused_adapter_dir,
+                    root=backend.adapter_root,
+                )
+            self._log(
+                f"Activated personal style profile {name!r} and refreshed local fused adapter"
+            )
+            return self.list_profiles()
+
+    def delete_profile(self, name: str) -> dict[str, Any]:
+        with self._lock:
+            local = self.local_store()
+            local.delete_personal_profile(name)
+            self._log(f"Deleted personal style profile {name!r}")
+            return self.list_profiles()
+
+    # -- zero-CLI local audio library & latent preparation -------------------
+
+    def _library_dir(self, split: str) -> Path:
+        if split not in {"train", "eval"}:
+            raise ValueError(f"split must be 'train' or 'eval', got {split!r}")
+        return self.cfg.client_dir / "library" / split
+
+    def _load_dataset_entries(self, split_dir: Path) -> list[dict[str, Any]]:
+        ds_path = split_dir / "dataset.json"
+        if not ds_path.is_file():
+            return []
+        try:
+            raw = json.loads(ds_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return []
+        samples = raw.get("samples", []) if isinstance(raw, dict) else raw
+        return [s for s in samples if isinstance(s, dict)]
+
+    def _save_dataset_entries(self, split_dir: Path, entries: list[dict[str, Any]]) -> Path:
+        split_dir.mkdir(parents=True, exist_ok=True)
+        ds_path = split_dir / "dataset.json"
+        tmp = ds_path.with_suffix(".tmp")
+        tmp.write_text(json.dumps({"samples": entries}, indent=2) + "\n", encoding="utf-8")
+        tmp.replace(ds_path)
+        return ds_path
+
+    def list_library(self) -> dict[str, Any]:
+        local = self.local_store()
+        splits_info: dict[str, Any] = {}
+        for split, tdir in (("train", local.tensor_dir), ("eval", local.eval_tensor_dir)):
+            sdir = self._library_dir(split)
+            entries_by_name = {
+                Path(str(e.get("audio_path", ""))).name: e for e in self._load_dataset_entries(sdir)
+            }
+            tracks: list[dict[str, Any]] = []
+            if sdir.is_dir():
+                for path in sorted(sdir.iterdir()):
+                    if not path.is_file() or path.suffix.lower() not in _AUDIO_EXTS:
+                        continue
+                    meta = entries_by_name.get(path.name, {})
+                    tracks.append(
+                        {
+                            "filename": path.name,
+                            "size_bytes": path.stat().st_size,
+                            "caption": str(meta.get("caption", "")),
+                            "lyrics": str(meta.get("lyrics", "[Instrumental]")),
+                        }
+                    )
+            tensor_count = len(list(tdir.glob("*.pt"))) if tdir.is_dir() else 0
+            splits_info[split] = {
+                "library_dir": str(sdir),
+                "tracks": tracks,
+                "track_count": len(tracks),
+                "prepared_tensors": tensor_count,
+            }
+        return {
+            "splits": splits_info,
+            "sources": self.store.load_sources(),
+        }
+
+    def upload_library_tracks(
+        self,
+        files: Sequence[tuple[str, bytes]],
+        *,
+        split: str = "train",
+        caption: str = "",
+        lyrics: str = "[Instrumental]",
+    ) -> dict[str, Any]:
+        if not files:
+            raise ValueError("select at least one local audio file to add to the library")
+        sdir = self._library_dir(split)
+        sdir.mkdir(parents=True, exist_ok=True)
+        with self._lock:
+            entries = self._load_dataset_entries(sdir)
+            by_name = {Path(str(e.get("audio_path", ""))).name: e for e in entries}
+            added: list[str] = []
+            for raw_name, data in files:
+                base = Path(raw_name).name
+                safe_name = _safe_segment(base, "filename")
+                if Path(safe_name).suffix.lower() not in _AUDIO_EXTS:
+                    raise ValueError(
+                        f"unsupported audio extension for {safe_name!r}; "
+                        f"allowed: {', '.join(sorted(_AUDIO_EXTS))}"
+                    )
+                dest = sdir / safe_name
+                dest.write_bytes(data)
+                by_name[safe_name] = {
+                    "audio_path": str(dest),
+                    "filename": safe_name,
+                    "caption": caption.strip() or Path(safe_name).stem.replace("_", " "),
+                    "lyrics": lyrics.strip() or "[Instrumental]",
+                }
+                added.append(safe_name)
+            ordered = [by_name[k] for k in sorted(by_name)]
+            self._save_dataset_entries(sdir, ordered)
+            self._log(f"Added {len(added)} local track(s) to {split} library (stays on device)")
+            return {"added": added, "library": self.list_library()}
+
+    def update_library_track(
+        self, *, split: str, filename: str, caption: str, lyrics: str
+    ) -> dict[str, Any]:
+        sdir = self._library_dir(split)
+        safe_name = _safe_segment(filename, "filename")
+        target = sdir / safe_name
+        if not target.is_file():
+            raise FileNotFoundError(f"track not found in {split} library: {safe_name}")
+        with self._lock:
+            entries = self._load_dataset_entries(sdir)
+            by_name = {Path(str(e.get("audio_path", ""))).name: e for e in entries}
+            by_name[safe_name] = {
+                "audio_path": str(target),
+                "filename": safe_name,
+                "caption": caption.strip(),
+                "lyrics": lyrics.strip() or "[Instrumental]",
+            }
+            self._save_dataset_entries(sdir, [by_name[k] for k in sorted(by_name)])
+            return self.list_library()
+
+    def delete_library_track(self, *, split: str, filename: str) -> dict[str, Any]:
+        sdir = self._library_dir(split)
+        safe_name = _safe_segment(filename, "filename")
+        target = (sdir / safe_name).resolve()
+        if not target.is_relative_to(sdir.resolve()) or not target.is_file():
+            raise FileNotFoundError(f"track not found in {split} library: {safe_name}")
+        with self._lock:
+            target.unlink()
+            entries = [
+                e
+                for e in self._load_dataset_entries(sdir)
+                if Path(str(e.get("audio_path", ""))).name != safe_name
+            ]
+            self._save_dataset_entries(sdir, entries)
+            self._log(f"Removed {safe_name} from local {split} library")
+            return self.list_library()
+
+    def prepare_library(
+        self,
+        *,
+        split: str = "train",
+        audio_dir: str | None = None,
+        max_duration: float = 240.0,
+    ) -> dict[str, Any]:
+        if split not in {"train", "eval"}:
+            raise ValueError(f"split must be 'train' or 'eval', got {split!r}")
+        if not (1.0 <= max_duration <= 1800.0):
+            raise ValueError("max_duration must be between 1 and 1800 seconds")
+
+        with self._lock:
+            spec = self.model_spec()
+            backend = get_backend(spec)
+            local = self.store.model(backend.key)
+            out_dir = local.tensor_dir if split == "train" else local.eval_tensor_dir
+
+            if audio_dir and audio_dir.strip():
+                src_dir = Path(audio_dir).expanduser().resolve()
+                if not src_dir.is_dir():
+                    raise FileNotFoundError(f"audio folder not found: {src_dir}")
+                ds_json = src_dir / "dataset.json"
+                ds_arg = ds_json if ds_json.is_file() else None
+            else:
+                src_dir = self._library_dir(split)
+                ds_json = src_dir / "dataset.json"
+                ds_arg = ds_json if ds_json.is_file() else None
+                if not src_dir.is_dir():
+                    raise FileNotFoundError(
+                        f"no tracks in local {split} library yet; upload audio or specify a folder"
+                    )
+
+            result = backend.prepare(
+                audio_dir=src_dir,
+                dataset_json=ds_arg,
+                out_dir=out_dir,
+                max_duration=max_duration,
+            )
+            if result.processed == 0:
+                raise ValueError(f"no supported audio files found in {src_dir}")
+            self.store.record_source(split, src_dir)
+            self._log(f"Prepared {result.processed}/{result.total} {split} track(s) into {out_dir}")
+            return {
+                "split": split,
+                "processed": result.processed,
+                "total": result.total,
+                "out_dir": str(out_dir),
+                "library": self.list_library(),
+                "overview": self.overview(),
+            }

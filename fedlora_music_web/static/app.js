@@ -4,6 +4,7 @@ const state = {
   audioMap: new Map(),
   playingVariant: null,
   selectedBundles: [],
+  selectedLibraryFiles: [],
 };
 
 const $ = (id) => document.getElementById(id);
@@ -65,6 +66,120 @@ function initTabs() {
 }
 
 // -- Render Overview ---------------------------------------------------------
+
+function renderTrustedPeers(peers) {
+  const list = $("trusted-peers-list");
+  list.innerHTML = "";
+  if (!peers.length) {
+    const p = document.createElement("p");
+    p.className = "muted";
+    p.textContent = "No trusted peers added yet.";
+    list.appendChild(p);
+    return;
+  }
+  for (const peer of peers) {
+    const row = document.createElement("div");
+    row.className = "session-item";
+    const info = document.createElement("div");
+    const strong = document.createElement("strong");
+    strong.textContent = peer.name;
+    const sub = document.createElement("div");
+    sub.className = "muted mono";
+    sub.textContent = peer.key_fingerprint;
+    info.append(strong, sub);
+
+    const rm = document.createElement("button");
+    rm.type = "button";
+    rm.className = "btn btn-danger btn-sm";
+    rm.textContent = "Remove";
+    rm.addEventListener("click", async () => {
+      try {
+        await api(`/api/peers/${encodeURIComponent(peer.key_fingerprint)}`, { method: "DELETE" });
+        toast(`Removed trusted peer "${peer.name}"`, "ok");
+        await refreshAll();
+      } catch (err) {
+        toast(err.message, "err");
+      }
+    });
+    row.append(info, rm);
+    list.appendChild(row);
+  }
+}
+
+function renderProfiles(profileState) {
+  const sel = $("profile-select");
+  sel.innerHTML = "";
+  const active = (profileState && profileState.active) || "default";
+  const profiles = (profileState && profileState.profiles) || [];
+  if (!profiles.length) {
+    const opt = document.createElement("option");
+    opt.value = "default";
+    opt.textContent = "default (untrained)";
+    sel.appendChild(opt);
+    $("btn-delete-profile").disabled = true;
+    return;
+  }
+  for (const p of profiles) {
+    const opt = document.createElement("option");
+    opt.value = p.name;
+    opt.textContent = p.active ? `${p.name} (active)` : p.name;
+    opt.selected = p.name === active;
+    sel.appendChild(opt);
+  }
+  $("btn-delete-profile").disabled = active === "default" || profiles.length <= 1;
+}
+
+function renderLibrary(library) {
+  const splits = (library && library.splits) || {};
+  const tr = splits.train || { tracks: [], track_count: 0, prepared_tensors: 0 };
+  const ev = splits.eval || { tracks: [], track_count: 0, prepared_tensors: 0 };
+  $("lib-train-tracks").textContent = String(tr.track_count || 0);
+  $("lib-train-tensors").textContent = String(tr.prepared_tensors || 0);
+  $("lib-eval-tracks").textContent = String(ev.track_count || 0);
+  $("lib-eval-tensors").textContent = String(ev.prepared_tensors || 0);
+
+  const tbody = $("library-tbody");
+  tbody.innerHTML = "";
+  const rows = [
+    ...(tr.tracks || []).map((t) => ({ split: "train", ...t })),
+    ...(ev.tracks || []).map((t) => ({ split: "eval", ...t })),
+  ];
+  if (!rows.length) {
+    tbody.innerHTML = '<tr><td colspan="5" class="muted">No local tracks uploaded yet.</td></tr>';
+    return;
+  }
+  for (const row of rows) {
+    const trEl = document.createElement("tr");
+    const cSplit = document.createElement("td");
+    cSplit.textContent = row.split;
+    const cName = document.createElement("td");
+    cName.textContent = row.filename;
+    const cCap = document.createElement("td");
+    cCap.textContent = row.caption || "—";
+    const cSize = document.createElement("td");
+    cSize.textContent = `${(row.size_bytes / 1024).toFixed(1)} KB`;
+    const cAct = document.createElement("td");
+    const delBtn = document.createElement("button");
+    delBtn.type = "button";
+    delBtn.className = "btn btn-danger btn-sm";
+    delBtn.textContent = "Remove";
+    delBtn.addEventListener("click", async () => {
+      try {
+        await api(
+          `/api/library/track/${encodeURIComponent(row.split)}/${encodeURIComponent(row.filename)}`,
+          { method: "DELETE" }
+        );
+        toast(`Removed ${row.filename}`, "ok");
+        await refreshAll();
+      } catch (err) {
+        toast(err.message, "err");
+      }
+    });
+    cAct.appendChild(delBtn);
+    trEl.append(cSplit, cName, cCap, cSize, cAct);
+    tbody.appendChild(trEl);
+  }
+}
 
 function renderOverview(data) {
   state.overview = data;
@@ -157,7 +272,8 @@ function renderOverview(data) {
   if (data.federation.public_key) {
     const pv = $("pubkey-view");
     pv.hidden = false;
-    pv.textContent = data.federation.public_key;
+    const fpLine = data.federation.key_fingerprint ? `${data.federation.key_fingerprint}\n` : "";
+    pv.textContent = `${fpLine}${data.federation.public_key}`;
   }
   const isToy = data.workspace.model_backend === "toy";
   $("btn-demo-round").disabled = !isToy;
@@ -188,6 +304,9 @@ function renderOverview(data) {
     }
   }
 
+  renderTrustedPeers(data.trusted_peers || []);
+  renderProfiles(data.personal_profiles || {});
+  renderLibrary(data.library || {});
   renderStudioHistory(data.studio_runs || []);
 }
 
@@ -207,7 +326,14 @@ async function refreshLogs() {
   }
 }
 
-// -- Safe Weight Sharing -----------------------------------------------------
+// -- Safe Weight Sharing & Trusted Peers -------------------------------------
+
+function _optionalCopyGate() {
+  const raw = $("share-copy-gate").value.trim();
+  if (!raw) return null;
+  const val = parseFloat(raw);
+  return Number.isFinite(val) ? val : null;
+}
 
 async function refreshSharePreview() {
   try {
@@ -215,6 +341,7 @@ async function refreshSharePreview() {
       source: $("share-source").value,
       sigma: parseFloat($("share-sigma").value),
       clip_norm: parseFloat($("share-clip").value),
+      max_copy_similarity: _optionalCopyGate(),
     };
     const prev = await api("/api/share/preview", {
       method: "POST",
@@ -253,6 +380,7 @@ function initSharing() {
     $("share-clip").dataset.touched = "1";
     refreshSharePreview();
   });
+  $("share-copy-gate").addEventListener("input", refreshSharePreview);
   $("share-source").addEventListener("change", refreshSharePreview);
   $("btn-share-preview").addEventListener("click", refreshSharePreview);
 
@@ -269,9 +397,12 @@ function initSharing() {
           adapter_kind: "global",
           sigma: parseFloat($("share-sigma").value),
           clip_norm: parseFloat($("share-clip").value),
+          sign: $("share-sign").checked,
+          max_copy_similarity: _optionalCopyGate(),
         }),
       });
       const m = res.manifest;
+      const sig = m.signature || {};
       $("export-receipt").hidden = false;
       const dl = $("export-download-link");
       dl.href = res.download_url;
@@ -279,6 +410,7 @@ function initSharing() {
       setKv($("export-receipt-kv"), [
         ["Bundle file", res.filename],
         ["Bundle SHA-256", m.bundle_sha256],
+        ["Signature", sig.signed ? `${sig.algorithm} · ${sig.key_fingerprint}` : "Unsigned"],
         ["Model", m.model_key],
         ["Personal weights", "FALSE (verified 0 personal tensors)"],
         ["Global tensors", `${m.style_leakage_audit.global_tensor_count} (${m.style_leakage_audit.total_parameters} params)`],
@@ -323,8 +455,14 @@ function initSharing() {
     }
     const fd = new FormData();
     fd.append("bundle", state.selectedBundles[0]);
+    fd.append("require_signed", $("merge-require-signed").checked ? "true" : "false");
+    fd.append("require_trusted", $("merge-require-trusted").checked ? "true" : "false");
     try {
       const res = await api("/api/share/verify", { method: "POST", body: fd });
+      const sig = res.signature || {};
+      const sigText = sig.signed
+        ? `${sig.trusted ? `TRUSTED (${sig.peer_name})` : "Valid (untrusted signer)"} · ${sig.key_fingerprint}`
+        : "Unsigned";
       $("verify-receipt").hidden = false;
       $("verify-receipt-title").textContent = res.compatible
         ? "Verified Safe Global Bundle (Compatible)"
@@ -332,12 +470,13 @@ function initSharing() {
       setKv($("verify-receipt-kv"), [
         ["File", res.uploaded_filename],
         ["Bundle SHA-256", res.bundle_sha256],
+        ["Signature", sigText],
         ["Model", res.model_key],
         ["Compatible", res.compatible ? "YES" : "NO"],
         ["Personal weights", "FALSE (0 personal tensors)"],
         ["Global tensors", `${res.style_leakage_audit.global_tensor_count}`],
       ]);
-      toast("Bundle passed SHA-256 and style-isolation audit", "ok");
+      toast("Bundle passed SHA-256, signature, and style-isolation audit", "ok");
     } catch (err) {
       toast(err.message, "err");
     }
@@ -353,10 +492,13 @@ function initSharing() {
       fd.append("bundles", f);
     }
     fd.append("install_to_client", $("merge-install").checked ? "true" : "false");
+    fd.append("method", $("merge-method").value);
+    fd.append("require_signed", $("merge-require-signed").checked ? "true" : "false");
+    fd.append("require_trusted", $("merge-require-trusted").checked ? "true" : "false");
     try {
       const res = await api("/api/share/merge", { method: "POST", body: fd });
       $("verify-receipt").hidden = false;
-      $("verify-receipt-title").textContent = `Merged ${res.peer_count} Peer Bundle(s) via Uniform FedAvg`;
+      $("verify-receipt-title").textContent = `Merged ${res.peer_count} Peer Bundle(s) (${res.aggregation_method})`;
       setKv($("verify-receipt-kv"), [
         ["Peers merged", res.peer_count],
         ["Aggregation", res.aggregation],
@@ -364,7 +506,43 @@ function initSharing() {
         ["Installed locally", res.installed_to_client ? "YES" : "NO"],
         ["Re-fused with style", res.re_fused_with_personal ? "YES" : "NO (no personal adapter yet)"],
       ]);
-      toast(`Merged ${res.peer_count} global bundle(s) safely`, "ok");
+      toast(`Merged ${res.peer_count} global bundle(s) via ${res.aggregation_method}`, "ok");
+      await refreshAll();
+    } catch (err) {
+      toast(err.message, "err");
+    }
+  });
+
+  // Trusted peers form
+  $("peer-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    try {
+      const entry = await api("/api/peers", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          name: $("peer-name").value.trim(),
+          public_key: $("peer-pubkey").value.trim(),
+        }),
+      });
+      $("peer-name").value = "";
+      $("peer-pubkey").value = "";
+      toast(`Added trusted peer "${entry.name}"`, "ok");
+      await refreshAll();
+    } catch (err) {
+      toast(err.message, "err");
+    }
+  });
+
+  $("btn-trust-self").addEventListener("click", async () => {
+    try {
+      const id = await api("/api/federation/identity", { method: "POST" });
+      await api("/api/peers", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name: "This Device (Self)", public_key: id.public_key }),
+      });
+      toast("Added this device's ECDSA public key to Trusted Peers", "ok");
       await refreshAll();
     } catch (err) {
       toast(err.message, "err");
@@ -372,7 +550,7 @@ function initSharing() {
   });
 }
 
-// -- A/B Listening Studio & Canvas Waveform ----------------------------------
+// -- A/B Listening Studio, Profiles & Canvas Waveform ------------------------
 
 async function drawWaveform(canvas, audioUrl, progress = 0) {
   const ctx = canvas.getContext("2d");
@@ -458,7 +636,9 @@ function renderActiveRun(run) {
   const deck = $("ab-player-deck");
   deck.hidden = false;
   $("ab-title").textContent = `A/B Comparison — "${run.caption}"`;
-  $("ab-meta").textContent = `${run.model_key} · seed ${run.seed} · ${run.duration}s · scale ${run.adapter_scale}`;
+  const blend = `g=${run.global_scale ?? 1.0} p=${run.personal_scale ?? 1.0}`;
+  const prof = run.personal_profile ? ` · profile ${run.personal_profile}` : "";
+  $("ab-meta").textContent = `${run.model_key}${prof} · seed ${run.seed} · ${run.duration}s · scale ${run.adapter_scale} (${blend})`;
 
   const skippedEl = $("ab-skipped");
   const skippedKeys = Object.keys(run.skipped || {});
@@ -475,7 +655,6 @@ function renderActiveRun(run) {
   grid.innerHTML = "";
 
   for (const clip of run.clips) {
-    // Quick A/B switch button
     const sbtn = document.createElement("button");
     sbtn.type = "button";
     sbtn.className = "btn btn-subtle btn-sm mono";
@@ -483,12 +662,17 @@ function renderActiveRun(run) {
     sbtn.addEventListener("click", () => playVariant(clip.variant));
     switcher.appendChild(sbtn);
 
-    // Clip card
     const card = document.createElement("div");
     card.className = "clip-card";
     const head = document.createElement("div");
     head.className = "clip-head";
-    head.innerHTML = `<span class="variant-name">${clip.variant}</span><span class="muted mono">${(clip.size_bytes / 1024).toFixed(1)} KB</span>`;
+    const vn = document.createElement("span");
+    vn.className = "variant-name";
+    vn.textContent = clip.variant;
+    const sz = document.createElement("span");
+    sz.className = "muted mono";
+    sz.textContent = `${(clip.size_bytes / 1024).toFixed(1)} KB`;
+    head.append(vn, sz);
 
     const canvas = document.createElement("canvas");
     canvas.className = "wave-canvas";
@@ -550,8 +734,14 @@ function renderStudioHistory(runs) {
     const row = document.createElement("div");
     row.className = "session-item";
     const info = document.createElement("div");
+    const strong = document.createElement("strong");
+    strong.textContent = run.caption;
+    const sub = document.createElement("div");
+    sub.className = "muted mono";
     const variants = (run.clips || []).map((c) => c.variant).join(", ");
-    info.innerHTML = `<strong>${run.caption}</strong><div class="muted mono">${run.run_id} · variants: ${variants || "none"} · seed ${run.seed}</div>`;
+    sub.textContent = `${run.run_id} · variants: ${variants || "none"} · seed ${run.seed}`;
+    info.append(strong, sub);
+
     const loadBtn = document.createElement("button");
     loadBtn.type = "button";
     loadBtn.className = "btn btn-subtle btn-sm";
@@ -565,6 +755,60 @@ function renderStudioHistory(runs) {
 function initStudio() {
   $("st-scale").addEventListener("input", () => {
     $("st-scale-val").textContent = Number($("st-scale").value).toFixed(1);
+  });
+  $("st-gscale").addEventListener("input", () => {
+    $("st-gscale-val").textContent = Number($("st-gscale").value).toFixed(1);
+  });
+  $("st-pscale").addEventListener("input", () => {
+    $("st-pscale-val").textContent = Number($("st-pscale").value).toFixed(1);
+  });
+
+  $("profile-select").addEventListener("change", async () => {
+    const name = $("profile-select").value;
+    if (!name) return;
+    try {
+      await api("/api/profiles/activate", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name }),
+      });
+      toast(`Switched to personal style profile "${name}"`, "ok");
+      await refreshAll();
+    } catch (err) {
+      toast(err.message, "err");
+    }
+  });
+
+  $("btn-save-profile").addEventListener("click", async () => {
+    const name = $("profile-new-name").value.trim();
+    if (!name) {
+      toast("Enter a profile name first", "err");
+      return;
+    }
+    try {
+      await api("/api/profiles", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name }),
+      });
+      $("profile-new-name").value = "";
+      toast(`Saved personal style profile "${name}"`, "ok");
+      await refreshAll();
+    } catch (err) {
+      toast(err.message, "err");
+    }
+  });
+
+  $("btn-delete-profile").addEventListener("click", async () => {
+    const name = $("profile-select").value;
+    if (!name || name === "default") return;
+    try {
+      await api(`/api/profiles/${encodeURIComponent(name)}`, { method: "DELETE" });
+      toast(`Deleted personal style profile "${name}"`, "ok");
+      await refreshAll();
+    } catch (err) {
+      toast(err.message, "err");
+    }
   });
 
   $("studio-form").addEventListener("submit", async (e) => {
@@ -589,6 +833,8 @@ function initStudio() {
           duration: parseFloat($("st-duration").value),
           seed: parseInt($("st-seed").value, 10),
           adapter_scale: parseFloat($("st-scale").value),
+          global_scale: parseFloat($("st-gscale").value),
+          personal_scale: parseFloat($("st-pscale").value),
           variants,
         }),
       });
@@ -600,6 +846,85 @@ function initStudio() {
     } finally {
       btn.disabled = false;
       btn.textContent = "Generate A/B Comparison";
+    }
+  });
+}
+
+// -- Zero-CLI Library & Prep -------------------------------------------------
+
+function initLibrary() {
+  const dz = $("lib-dropzone");
+  const fileIn = $("lib-files");
+  const setFiles = (fileList) => {
+    state.selectedLibraryFiles = Array.from(fileList || []);
+    $("lib-file-list").textContent = state.selectedLibraryFiles.length
+      ? state.selectedLibraryFiles.map((f) => f.name).join(", ")
+      : "No audio files selected";
+  };
+  fileIn.addEventListener("change", () => setFiles(fileIn.files));
+  dz.addEventListener("dragover", (e) => {
+    e.preventDefault();
+    dz.classList.add("dragover");
+  });
+  dz.addEventListener("dragleave", () => dz.classList.remove("dragover"));
+  dz.addEventListener("drop", (e) => {
+    e.preventDefault();
+    dz.classList.remove("dragover");
+    setFiles(e.dataTransfer.files);
+  });
+
+  $("library-upload-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    if (!state.selectedLibraryFiles.length) {
+      toast("Select at least one local audio file first", "err");
+      return;
+    }
+    const fd = new FormData();
+    for (const f of state.selectedLibraryFiles) {
+      fd.append("tracks", f);
+    }
+    fd.append("split", $("lib-split").value);
+    fd.append("caption", $("lib-caption").value.trim());
+    fd.append("lyrics", $("lib-lyrics").value.trim() || "[Instrumental]");
+    const btn = $("btn-lib-upload");
+    btn.disabled = true;
+    try {
+      const res = await api("/api/library/upload", { method: "POST", body: fd });
+      state.selectedLibraryFiles = [];
+      fileIn.value = "";
+      $("lib-file-list").textContent = "No audio files selected";
+      toast(`Added ${res.added.length} track(s) to local library`, "ok");
+      await refreshAll();
+    } catch (err) {
+      toast(err.message, "err");
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  $("library-prepare-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const btn = $("btn-run-prepare");
+    btn.disabled = true;
+    btn.textContent = "Preparing…";
+    try {
+      const res = await api("/api/library/prepare", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          split: $("prep-split").value,
+          audio_dir: $("prep-audio-dir").value.trim() || null,
+          max_duration: parseFloat($("prep-max-dur").value),
+        }),
+      });
+      renderOverview(res.overview);
+      await refreshLogs();
+      toast(`Prepared ${res.processed}/${res.total} ${res.split} tensor(s) locally`, "ok");
+    } catch (err) {
+      toast(err.message, "err");
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "Prepare Tensors Locally";
     }
   });
 }
@@ -678,7 +1003,7 @@ function initControls() {
     try {
       const res = await api("/api/federation/identity", { method: "POST" });
       $("pubkey-view").hidden = false;
-      $("pubkey-view").textContent = res.public_key;
+      $("pubkey-view").textContent = `${res.key_fingerprint}\n${res.public_key}`;
       toast("ECDSA P-384 identity key ready (0600)", "ok");
       await refreshAll();
     } catch (err) {
@@ -727,6 +1052,7 @@ function initControls() {
 initTabs();
 initSharing();
 initStudio();
+initLibrary();
 initControls();
 refreshAll().catch((err) => toast(err.message, "err"));
 setInterval(() => {

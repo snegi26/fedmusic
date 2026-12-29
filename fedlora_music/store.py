@@ -176,3 +176,115 @@ class ModelStore:
             if isinstance(rnd, int) and rnd > last:
                 last = rnd
         return last
+
+    # -- multi-style personal adapter profiles (strictly local) --------------
+
+    @property
+    def personal_profiles_dir(self) -> Path:
+        return self.state_dir / "personal_profiles"
+
+    @property
+    def active_profile_path(self) -> Path:
+        return self.state_dir / "active_personal_profile.txt"
+
+    @staticmethod
+    def _validate_profile_name(name: str) -> str:
+        clean = name.strip()
+        allowed = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-")
+        if not clean or len(clean) > 48 or any(ch not in allowed for ch in clean):
+            raise ValueError(
+                f"invalid personal profile name {name!r}; use 1-48 alphanumeric, '-', or '_' chars"
+            )
+        return clean
+
+    def active_personal_profile(self) -> str:
+        if self.active_profile_path.is_file():
+            text = self.active_profile_path.read_text(encoding="utf-8").strip()
+            if text:
+                return text
+        return "default"
+
+    def profile_path(self, name: str) -> Path:
+        clean = self._validate_profile_name(name)
+        return self.personal_profiles_dir / f"{clean}.safetensors"
+
+    def list_personal_profiles(self) -> list[dict[str, Any]]:
+        active = self.active_personal_profile()
+        names: set[str] = set()
+        if self.personal_adapter_path.is_file():
+            names.add(active)
+            names.add("default")
+        if self.personal_profiles_dir.is_dir():
+            for p in self.personal_profiles_dir.glob("*.safetensors"):
+                names.add(p.stem)
+        profiles: list[dict[str, Any]] = []
+        for name in sorted(names):
+            p = self.profile_path(name)
+            exists = p.is_file() or (name == active and self.personal_adapter_path.is_file())
+            size = (
+                p.stat().st_size
+                if p.is_file()
+                else (
+                    self.personal_adapter_path.stat().st_size
+                    if name == active and self.personal_adapter_path.is_file()
+                    else 0
+                )
+            )
+            profiles.append(
+                {
+                    "name": name,
+                    "active": name == active,
+                    "exists": exists,
+                    "size_bytes": size,
+                }
+            )
+        return profiles
+
+    def save_personal_profile(
+        self, name: str, state: dict[str, torch.Tensor] | None = None
+    ) -> Path:
+        """Save ``state`` (or the current personal adapter) under a named local style profile."""
+        clean = self._validate_profile_name(name)
+        tensors = state if state is not None else self.load_tensors(self.personal_adapter_path)
+        if tensors is None:
+            raise FileNotFoundError(
+                "no trained personal adapter to save; complete at least one training round first"
+            )
+        dest = self.profile_path(clean)
+        self.save_tensors(dest, tensors)
+        return dest
+
+    def activate_personal_profile(self, name: str) -> Path:
+        """Switch the active personal adapter to ``name``, snapshotting the previous one first."""
+        clean = self._validate_profile_name(name)
+        prev = self.active_personal_profile()
+        if prev != clean and self.personal_adapter_path.is_file():
+            prev_state = self.load_tensors(self.personal_adapter_path)
+            if prev_state is not None:
+                self.save_tensors(self.profile_path(prev), prev_state)
+
+        target_path = self.profile_path(clean)
+        target_state = self.load_tensors(target_path)
+        if target_state is None:
+            if clean == prev and self.personal_adapter_path.is_file():
+                target_state = self.load_tensors(self.personal_adapter_path)
+            else:
+                raise FileNotFoundError(f"personal style profile {clean!r} not found")
+        assert target_state is not None
+        self.save_tensors(self.personal_adapter_path, target_state)
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        tmp = self.active_profile_path.with_suffix(".tmp")
+        tmp.write_text(clean + "\n", encoding="utf-8")
+        tmp.replace(self.active_profile_path)
+        return self.personal_adapter_path
+
+    def delete_personal_profile(self, name: str) -> None:
+        clean = self._validate_profile_name(name)
+        if clean == "default":
+            raise ValueError("cannot delete the 'default' personal profile")
+        if clean == self.active_personal_profile():
+            raise ValueError(f"cannot delete active profile {clean!r}; switch profiles first")
+        target = self.profile_path(clean)
+        if not target.is_file():
+            raise FileNotFoundError(f"personal style profile {clean!r} not found")
+        target.unlink()

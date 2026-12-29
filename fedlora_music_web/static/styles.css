@@ -794,3 +794,49 @@ code,
 .toast.err {
   background: var(--crimson);
 }
+
+/* Phase 5 additions: profiles bar, trusted peers & stacked checkboxes */
+.check-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.field-wide {
+  grid-column: span 2;
+}
+
+@media (max-width: 640px) {
+  .field-wide {
+    grid-column: span 1;
+  }
+}
+
+.profile-bar {
+  display: grid;
+  grid-template-columns: minmax(180px, 260px) 1fr;
+  gap: 14px;
+  align-items: end;
+  padding: 12px 14px;
+  background: var(--bg-inset);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+}
+
+.profile-save {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  align-items: end;
+}
+
+.profile-save .field {
+  flex: 1 1 180px;
+}
+
+@media (max-width: 720px) {
+  .profile-bar {
+    grid-template-columns: 1fr;
+  }
+}
+
