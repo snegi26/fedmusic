@@ -40,7 +40,7 @@ jobs:
       # torch is not a declared dependency (ACE-Step pins its own wheels). The tests use
       # the toy backend, so the small CPU-only build is enough. ACE-Step is not installed.
       - run: pip install torch --index-url https://download.pytorch.org/whl/cpu
-      - run: pip install -e ".[dev]"
+      - run: pip install -e ".[dev,web]"
       - name: Validate environment with fedlora-doctor
         run: fedlora-doctor
       - name: Run unit, integration, and regression tests with coverage gate
@@ -77,9 +77,9 @@ jobs:
           python-version: "3.12"
           cache: pip
       - run: pip install torch --index-url https://download.pytorch.org/whl/cpu
-      - run: pip install -e . bandit pip-audit pip-licenses
+      - run: pip install -e ".[web]" bandit pip-audit pip-licenses
       - name: Static security scan (Bandit)
-        run: bandit -r fedlora_music fedlora_music_ui -ll
+        run: bandit -r fedlora_music fedlora_music_ui fedlora_music_web -ll
       - name: Dependency vulnerability audit (pip-audit)
         continue-on-error: true
         run: |

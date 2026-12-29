@@ -334,6 +334,21 @@ flower-supernode --superlink fl.example.org:9092 --root-certificates ca.crt \
 - run your own SuperLink, or join only operators you trust to submit this exact app; or
 - use `flower-supernode --trusted-entities trusted.yaml`, which rejects bundles not signed by a listed publisher key. This needs a SuperLink that supports app verification.
 
+## Local Web Studio (vendor-neutral)
+
+A browser-based local UI served strictly on `127.0.0.1` that works across Linux, macOS, and Windows (CUDA, ROCm, Apple MPS, or CPU) with no OS GUI toolkit dependencies:
+
+```bash
+pip install -e ".[web]"
+fedlora-web --client-dir clients/client-0 --model-backend toy
+# Or with ACE-Step 1.5:
+fedlora-web --client-dir clients/client-0 --model-backend acestep --model-root ../ACE-Step-1.5
+```
+
+- **Safe Weight Sharing:** Export DP-sanitized `global` adapter bundles (`.tar.gz`) with live ε budget preview, local `node_config.toml` floor enforcement, copy-screen readout, and SHA-256 receipts. Exporting `personal` or `fused` style weights is blocked at both the UI and API layers (`403 Forbidden`). Upload 1+ peer global bundles to verify SHA-256 + zero-personal-tensor isolation and merge them via uniform FFA-LoRA FedAvg (optionally re-fusing with your unchanged local `personal` style).
+- **A/B Listening Studio:** Generate the same prompt and seed across `base`, `global`, `personal`, and `fused` side-by-side with decoded waveform visualization and instant A/B playback switching.
+- **Privacy & Training Dashboard:** Live ε budget gauge, `node_config.toml` editor, ECDSA P-384 SuperNode identity & Join/Leave controls, local toy DP round trigger, and redacted activity logs.
+
 ## Desktop app (macOS)
 
 A small Toga app with one window and four steps: set up, prepare songs, join, generate. It holds no ML code. Every job runs as a child process in the ACE-Step environment, so the app stays responsive and model memory is freed when a job ends.
