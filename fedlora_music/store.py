@@ -73,7 +73,20 @@ class ClientStore:
     def record_source(self, split: str, audio_dir: Path) -> None:
         sources = {**self.load_sources(), split: str(audio_dir)}
         self.root.mkdir(parents=True, exist_ok=True)
-        self.sources_path.write_text(json.dumps(sources, indent=2), encoding="utf-8")
+        tmp = self.sources_path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(sources, indent=2), encoding="utf-8")
+        tmp.replace(self.sources_path)
+
+    def cleanup_stale_tmp(self) -> int:
+        """Remove orphaned ``*.tmp`` files left behind by an interrupted write."""
+        removed = 0
+        for folder in (self.root, self.root / "state"):
+            if not folder.is_dir():
+                continue
+            for p in folder.glob("*.tmp"):
+                p.unlink(missing_ok=True)
+                removed += 1
+        return removed
 
 
 @dataclass(frozen=True)
@@ -135,3 +148,31 @@ class ModelStore:
         self.state_dir.mkdir(parents=True, exist_ok=True)
         with self.log_path.open("a", encoding="utf-8") as fh:
             fh.write(json.dumps({"ts": time.time(), **record}) + "\n")
+
+    def cleanup_stale_tmp(self) -> int:
+        """Remove orphaned ``*.tmp`` files in this model's state directory."""
+        if not self.state_dir.is_dir():
+            return 0
+        removed = 0
+        for p in self.state_dir.glob("*.tmp"):
+            p.unlink(missing_ok=True)
+            removed += 1
+        return removed
+
+    def last_completed_round(self) -> int:
+        """Return the last valid logged round number, or 0 if no rounds completed."""
+        if not self.log_path.is_file():
+            return 0
+        last = 0
+        for line in self.log_path.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                rec = json.loads(line)
+            except ValueError:
+                continue
+            rnd = rec.get("round")
+            if isinstance(rnd, int) and rnd > last:
+                last = rnd
+        return last

@@ -40,6 +40,10 @@ def ensure_identity(out_dir: Path) -> tuple[Path, str]:
             )
             + b"\n"
         )
+    else:
+        from fedlora_music.security import check_private_key_permissions
+
+        check_private_key_permissions(priv)
     return priv, pub.read_text().strip()
 
 

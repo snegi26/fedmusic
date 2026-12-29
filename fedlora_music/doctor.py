@@ -215,6 +215,18 @@ def run_checks(
         results.append(check_model_root(model_root, model_variant))
     if client_dir is not None:
         results.append(check_client_dir(client_dir))
+        key_path = client_dir.expanduser().resolve() / "keys" / "supernode_key"
+        if key_path.is_file():
+            from fedlora_music.security import check_private_key_permissions
+
+            try:
+                check_private_key_permissions(key_path)
+            except PermissionError as exc:
+                results.append(CheckResult("identity-key", "fail", str(exc)))
+            else:
+                results.append(
+                    CheckResult("identity-key", "ok", f"restricted permissions: {key_path}")
+                )
     if node_config is not None:
         results.append(check_node_config(node_config))
     return results

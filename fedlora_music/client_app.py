@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import logging
 import secrets
+import time
 from collections import OrderedDict
 
 from flwr.app import ArrayRecord, Context, Error, Message, MetricRecord, RecordDict
@@ -37,7 +38,7 @@ from fedlora_music.adapters import (
 )
 from fedlora_music.backends import get_backend
 from fedlora_music.config import BackendNotAllowedError, FedLoRAConfig, LocalPolicy
-from fedlora_music.model import get_runtime
+from fedlora_music.model import get_runtime, release_accelerator_memory
 from fedlora_music.privacy import PrivacyLedger, privatize_update
 from fedlora_music.store import ClientStore
 from fedlora_music.trainer import train_local
@@ -55,6 +56,7 @@ app = ClientApp()
 
 @app.train()
 def train(msg: Message, context: Context) -> Message:
+    t0 = time.monotonic()
     cfg = FedLoRAConfig.from_run_config(context.run_config)
     policy = LocalPolicy.from_node_config(context.node_config)
     privacy = policy.effective_privacy(cfg.privacy)
@@ -67,6 +69,7 @@ def train(msg: Message, context: Context) -> Message:
     except BackendNotAllowedError as exc:
         logger.warning("%s: %s", store.root, exc)
         return Message(Error(ERR_BACKEND_NOT_ALLOWED, str(exc)), reply_to=msg)
+    store.cleanup_stale_tmp()
     ledger = PrivacyLedger.load(store.ledger_path)
     eps_next = ledger.epsilon(privacy.delta, extra=privacy.noise_multiplier)
     if eps_next > privacy.epsilon_budget:
@@ -85,6 +88,7 @@ def train(msg: Message, context: Context) -> Message:
     rt = get_runtime(spec)
     model = rt.model
     local = store.model(backend.key)
+    local.cleanup_stale_tmp()
 
     # 2. Install the received global adapter and this client's own personal adapter.
     received = msg.content["arrays"].to_torch_state_dict()
@@ -122,15 +126,29 @@ def train(msg: Message, context: Context) -> Message:
     )
     ledger.record(privacy.noise_multiplier)
     ledger.save(store.ledger_path)
+    rnd = int(msg.content["config"].get("server-round", -1))
+    elapsed = time.monotonic() - t0
     local.append_log(
         {
-            "round": int(msg.content["config"].get("server-round", -1)),
+            "round": rnd,
             "loss": loss,
             "pre_clip_norm": pre_clip_norm,
             "epsilon": eps_next,
             "noise_multiplier": privacy.noise_multiplier,
+            "elapsed_s": round(elapsed, 3),
         }
     )
+    logger.info(
+        "%s round=%d loss=%.4f pre_clip=%.4f eps=%.2f/%.2f (%.1fs)",
+        store.root.name,
+        rnd,
+        loss,
+        pre_clip_norm,
+        eps_next,
+        privacy.epsilon_budget,
+        elapsed,
+    )
+    release_accelerator_memory(rt.device)
 
     # 6. Reply. Uniform weight: sample counts would leak data size and break the
     #    per-client sensitivity bound. Epsilon derives only from public parameters.

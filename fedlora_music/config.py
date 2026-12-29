@@ -12,6 +12,7 @@ Two sources, with different trust:
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -32,13 +33,19 @@ class AdapterSpec:
 
     def __post_init__(self) -> None:
         if not self.target_modules:
-            raise ValueError("target-modules must name at least one module")
+            raise ValueError(
+                "target-modules must name at least one module (e.g. 'q_proj,k_proj,v_proj,o_proj')"
+            )
         for name, value in (
             ("global-rank", self.global_rank),
+            ("global-alpha", self.global_alpha),
             ("personal-rank", self.personal_rank),
+            ("personal-alpha", self.personal_alpha),
         ):
             if value <= 0:
                 raise ValueError(f"{name} must be > 0, got {value}")
+        if not (0.0 <= self.lora_dropout < 1.0) or math.isnan(self.lora_dropout):
+            raise ValueError(f"lora-dropout must be in [0, 1), got {self.lora_dropout}")
 
 
 # Backends shipped with this package. Only these run unless a client's node config
@@ -49,6 +56,15 @@ BUILTIN_BACKENDS: frozenset[str] = frozenset({"acestep", "toy"})
 def _legacy_root(cfg: Mapping[str, Any]) -> Any:
     """``model-root``, falling back to the pre-backend key ``ace-project-root``."""
     return cfg.get("model-root") or cfg.get("ace-project-root") or None
+
+
+def _require(rc: Mapping[str, Any], key: str) -> Any:
+    if key not in rc:
+        raise KeyError(
+            f"missing required run config key {key!r}; set it under [tool.flwr.app.config] "
+            "or pass --run-config"
+        )
+    return rc[key]
 
 
 @dataclass(frozen=True)
@@ -65,6 +81,12 @@ class ModelSpec:
     variant: str
     adapters: AdapterSpec | None = None  # not needed to prepare data or generate
 
+    def __post_init__(self) -> None:
+        if not self.backend or not self.backend.strip():
+            raise ValueError(
+                "model-backend must be a non-empty backend name (e.g. 'acestep', 'toy')"
+            )
+
 
 @dataclass(frozen=True)
 class PrivacySpec:
@@ -76,12 +98,18 @@ class PrivacySpec:
     epsilon_budget: float
 
     def __post_init__(self) -> None:
-        if self.clip_norm <= 0:
-            raise ValueError("dp-clip-norm must be > 0")
-        if self.noise_multiplier <= 0:
-            raise ValueError("dp-noise-multiplier must be > 0 (0 would disable DP)")
-        if not 0 < self.delta < 1:
-            raise ValueError("dp-delta must be in (0, 1)")
+        if self.clip_norm <= 0 or math.isnan(self.clip_norm) or math.isinf(self.clip_norm):
+            raise ValueError(f"dp-clip-norm must be finite and > 0, got {self.clip_norm}")
+        if (
+            self.noise_multiplier <= 0
+            or math.isnan(self.noise_multiplier)
+            or math.isinf(self.noise_multiplier)
+        ):
+            raise ValueError("dp-noise-multiplier must be finite and > 0 (0 would disable DP)")
+        if not (0.0 < self.delta < 1.0) or math.isnan(self.delta):
+            raise ValueError(f"dp-delta must be in (0, 1), got {self.delta}")
+        if self.epsilon_budget <= 0 or math.isnan(self.epsilon_budget):
+            raise ValueError(f"dp-epsilon-budget must be > 0, got {self.epsilon_budget}")
 
 
 @dataclass(frozen=True)
@@ -92,6 +120,21 @@ class TrainSpec:
     lr_personal: float
     grad_clip: float
     cfg_ratio: float
+
+    def __post_init__(self) -> None:
+        if self.local_steps <= 0:
+            raise ValueError(f"local-steps must be > 0, got {self.local_steps}")
+        if self.batch_size <= 0:
+            raise ValueError(f"batch-size must be > 0, got {self.batch_size}")
+        for name, value in (
+            ("lr-global", self.lr_global),
+            ("lr-personal", self.lr_personal),
+            ("grad-clip", self.grad_clip),
+        ):
+            if value <= 0 or math.isnan(value) or math.isinf(value):
+                raise ValueError(f"{name} must be finite and > 0, got {value}")
+        if not (0.0 <= self.cfg_ratio <= 1.0) or math.isnan(self.cfg_ratio):
+            raise ValueError(f"cfg-ratio must be in [0, 1], got {self.cfg_ratio}")
 
 
 @dataclass(frozen=True)
@@ -106,19 +149,33 @@ class FedLoRAConfig:
     min_train_nodes: int
     min_available_nodes: int
     seed: int
+    resume: bool = False
+
+    def __post_init__(self) -> None:
+        if self.num_server_rounds <= 0:
+            raise ValueError(f"num-server-rounds must be > 0, got {self.num_server_rounds}")
+        if not (0.0 < self.fraction_train <= 1.0) or math.isnan(self.fraction_train):
+            raise ValueError(f"fraction-train must be in (0, 1], got {self.fraction_train}")
+        if self.min_train_nodes <= 0:
+            raise ValueError(f"min-train-nodes must be > 0, got {self.min_train_nodes}")
+        if self.min_available_nodes < self.min_train_nodes:
+            raise ValueError(
+                f"min-available-nodes ({self.min_available_nodes}) must be >= "
+                f"min-train-nodes ({self.min_train_nodes})"
+            )
 
     @classmethod
     def from_run_config(cls, rc: Mapping[str, Any]) -> FedLoRAConfig:
         adapters = AdapterSpec(
             target_modules=tuple(
-                m.strip() for m in str(rc["target-modules"]).split(",") if m.strip()
+                m.strip() for m in str(_require(rc, "target-modules")).split(",") if m.strip()
             ),
-            global_rank=int(rc["global-rank"]),
-            global_alpha=int(rc["global-alpha"]),
-            personal_rank=int(rc["personal-rank"]),
-            personal_alpha=int(rc["personal-alpha"]),
-            lora_dropout=float(rc["lora-dropout"]),
-            freeze_global_a=bool(rc["freeze-global-a"]),
+            global_rank=int(_require(rc, "global-rank")),
+            global_alpha=int(_require(rc, "global-alpha")),
+            personal_rank=int(_require(rc, "personal-rank")),
+            personal_alpha=int(_require(rc, "personal-alpha")),
+            lora_dropout=float(_require(rc, "lora-dropout")),
+            freeze_global_a=bool(_require(rc, "freeze-global-a")),
         )
         root = _legacy_root(rc)
         return cls(
@@ -129,26 +186,27 @@ class FedLoRAConfig:
                 adapters=adapters,
             ),
             privacy=PrivacySpec(
-                clip_norm=float(rc["dp-clip-norm"]),
-                noise_multiplier=float(rc["dp-noise-multiplier"]),
-                delta=float(rc["dp-delta"]),
-                epsilon_budget=float(rc["dp-epsilon-budget"]),
+                clip_norm=float(_require(rc, "dp-clip-norm")),
+                noise_multiplier=float(_require(rc, "dp-noise-multiplier")),
+                delta=float(_require(rc, "dp-delta")),
+                epsilon_budget=float(_require(rc, "dp-epsilon-budget")),
             ),
             train=TrainSpec(
-                local_steps=int(rc["local-steps"]),
-                batch_size=int(rc["batch-size"]),
-                lr_global=float(rc["lr-global"]),
-                lr_personal=float(rc["lr-personal"]),
-                grad_clip=float(rc["grad-clip"]),
-                cfg_ratio=float(rc["cfg-ratio"]),
+                local_steps=int(_require(rc, "local-steps")),
+                batch_size=int(_require(rc, "batch-size")),
+                lr_global=float(_require(rc, "lr-global")),
+                lr_personal=float(_require(rc, "lr-personal")),
+                grad_clip=float(_require(rc, "grad-clip")),
+                cfg_ratio=float(_require(rc, "cfg-ratio")),
             ),
-            clients_root=Path(str(rc["clients-root"])).expanduser().resolve(),
-            server_output_dir=Path(str(rc["server-output-dir"])).expanduser().resolve(),
-            num_server_rounds=int(rc["num-server-rounds"]),
-            fraction_train=float(rc["fraction-train"]),
-            min_train_nodes=int(rc["min-train-nodes"]),
-            min_available_nodes=int(rc["min-available-nodes"]),
-            seed=int(rc["seed"]),
+            clients_root=Path(str(_require(rc, "clients-root"))).expanduser().resolve(),
+            server_output_dir=Path(str(_require(rc, "server-output-dir"))).expanduser().resolve(),
+            num_server_rounds=int(_require(rc, "num-server-rounds")),
+            fraction_train=float(_require(rc, "fraction-train")),
+            min_train_nodes=int(_require(rc, "min-train-nodes")),
+            min_available_nodes=int(_require(rc, "min-available-nodes")),
+            seed=int(_require(rc, "seed")),
+            resume=bool(rc.get("resume", False)),
         )
 
 
@@ -172,6 +230,23 @@ class LocalPolicy:
     epsilon_budget: float | None = None
     min_noise_multiplier: float = 0.0
     max_delta: float = 1.0
+
+    def __post_init__(self) -> None:
+        if self.epsilon_budget is not None and (
+            self.epsilon_budget <= 0 or math.isnan(self.epsilon_budget)
+        ):
+            raise ValueError(f"node config epsilon-budget must be > 0, got {self.epsilon_budget}")
+        if (
+            self.min_noise_multiplier < 0
+            or math.isnan(self.min_noise_multiplier)
+            or math.isinf(self.min_noise_multiplier)
+        ):
+            raise ValueError(
+                f"node config min-noise-multiplier must be finite and >= 0, "
+                f"got {self.min_noise_multiplier}"
+            )
+        if not (0.0 < self.max_delta <= 1.0) or math.isnan(self.max_delta):
+            raise ValueError(f"node config max-dp-delta must be in (0, 1], got {self.max_delta}")
 
     @classmethod
     def from_node_config(cls, nc: Mapping[str, Any]) -> LocalPolicy:

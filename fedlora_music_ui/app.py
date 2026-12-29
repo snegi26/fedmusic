@@ -21,8 +21,10 @@ from toga.style import Pack
 from toga.style.pack import COLUMN, ROW
 
 from fedlora_music_ui.settings import (
+    DEFAULT_VARIANTS,
     Settings,
     child_env,
+    doctor_cmd,
     generate_cmd,
     identity_cmd,
     open_file_cmd,
@@ -72,12 +74,18 @@ class Job:
     def stop(self, timeout: float = 10.0) -> None:
         if not self.running:
             return
-        pgid = os.getpgid(self.proc.pid)
-        os.killpg(pgid, signal.SIGTERM)
+        try:
+            pgid = os.getpgid(self.proc.pid)
+            os.killpg(pgid, signal.SIGTERM)
+        except ProcessLookupError:
+            return
         try:
             self.proc.wait(timeout=timeout)
         except subprocess.TimeoutExpired:
-            os.killpg(pgid, signal.SIGKILL)
+            try:
+                os.killpg(pgid, signal.SIGKILL)
+            except ProcessLookupError:
+                return
 
 
 def _col(*children: toga.Widget, margin: int = 6) -> toga.Box:
@@ -103,12 +111,14 @@ class FedLoRAApp(toga.App):
         if not self.s.data_dir:
             self.s.data_dir = str(Path(self.paths.data) / "client")
 
-        self.task: Job | None = None  # prepare / identity / generate (one at a time)
+        self.task: Job | None = None  # prepare / identity / generate / doctor (one at a time)
         self.node: Job | None = None  # the SuperNode while joined
         self.last_audio: str | None = None
         self._log: deque[str] = deque(maxlen=_LOG_LINES)
 
         # Setup ---------------------------------------------------------------
+        backends = sorted({*DEFAULT_VARIANTS, self.s.model_backend})
+        self.backend_sel = toga.Selection(items=backends, value=self.s.model_backend)
         self.ace_in = toga.TextInput(value=self.s.ace_project_root, style=Pack(flex=1))
         self.python_in = toga.TextInput(
             value=self.s.python, placeholder="default: <ACE-Step>/.venv/bin/python",
@@ -123,13 +133,14 @@ class FedLoRAApp(toga.App):
         self.sigma_in = toga.NumberInput(value=self.s.min_noise_multiplier, min=0.1, step=0.1)
 
         # Actions -------------------------------------------------------------
+        self.doctor_btn = toga.Button("Check setup", on_press=self.on_doctor)
         self.prepare_btn = toga.Button("Prepare my songs", on_press=self.on_prepare)
         self.identity_btn = toga.Button("Create identity key", on_press=self.on_identity)
         self.join_btn = toga.Button("Join federation", on_press=self.on_join_toggle)
         self.caption_in = toga.TextInput(
             placeholder="e.g. warm lo-fi hip hop, dusty drums, rhodes", style=Pack(flex=1)
         )
-        self.duration_in = toga.NumberInput(value=30, min=10, max=600, step=5)
+        self.duration_in = toga.NumberInput(value=30, min=1, max=600, step=5)
         self.generate_btn = toga.Button("Generate", on_press=self.on_generate)
         self.play_btn = toga.Button("Play last", on_press=self.on_play, enabled=False)
 
@@ -151,6 +162,7 @@ class FedLoRAApp(toga.App):
 
         content = _col(
             _heading("1 · Setup"),
+            _row(_label("Model backend"), self.backend_sel, self.doctor_btn),
             _row(_label("ACE-Step folder"), self.ace_in, browse(self.ace_in)),
             _row(_label("Python runtime"), self.python_in),
             _row(_label("My songs"), self.songs_in, browse(self.songs_in)),
@@ -171,7 +183,7 @@ class FedLoRAApp(toga.App):
             margin=14,
         )
 
-        self.main_window = toga.MainWindow(title=self.formal_name, size=(820, 900))
+        self.main_window = toga.MainWindow(title=self.formal_name, size=(820, 920))
         self.main_window.content = toga.ScrollContainer(content=content, horizontal=False)
         self.on_exit = self._on_exit
         self.main_window.show()
@@ -185,6 +197,7 @@ class FedLoRAApp(toga.App):
     # -- helpers -----------------------------------------------------------------
     def _collect(self) -> Settings:
         s = self.s
+        s.model_backend = str(self.backend_sel.value or s.model_backend)
         s.ace_project_root = self.ace_in.value.strip()
         s.python = self.python_in.value.strip()
         s.songs_dir = self.songs_in.value.strip()
@@ -209,10 +222,13 @@ class FedLoRAApp(toga.App):
         return bool(problems)
 
     def _set_busy(self, busy: bool) -> None:
-        for b in (self.prepare_btn, self.identity_btn, self.generate_btn):
+        for b in (self.doctor_btn, self.prepare_btn, self.identity_btn, self.generate_btn):
             b.enabled = not busy
 
     def _start_task(self, cmd: list[str], on_done: Callable[[int], None]) -> None:
+        if self.task and self.task.running:
+            self._append("Another task is already running; wait for it to finish.")
+            return
         self._set_busy(True)
         self._append(f"$ {' '.join(cmd[:4])} …")
 
@@ -221,7 +237,11 @@ class FedLoRAApp(toga.App):
             self._append(f"[exit {code}]")
             on_done(code)
 
-        self.task = Job(cmd, self.loop, self._append, finished)
+        try:
+            self.task = Job(cmd, self.loop, self._append, finished)
+        except OSError as exc:
+            self._set_busy(False)
+            self._append(f"Failed to launch command: {exc}")
 
     def _refresh_status(self) -> None:
         try:
@@ -236,6 +256,10 @@ class FedLoRAApp(toga.App):
         )
 
     # -- actions -----------------------------------------------------------------
+    async def on_doctor(self, _: toga.Widget, **kwargs: object) -> None:
+        if not await self._blocked("doctor"):
+            self._start_task(doctor_cmd(self.s), lambda code: None)
+
     async def on_prepare(self, _: toga.Widget, **kwargs: object) -> None:
         if not await self._blocked("prepare"):
             self._start_task(prepare_cmd(self.s), lambda code: None)
